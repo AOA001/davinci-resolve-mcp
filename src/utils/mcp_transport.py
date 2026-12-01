@@ -123,12 +123,14 @@ def _auth_middleware_cls(token):
     from starlette.middleware.base import BaseHTTPMiddleware
     from starlette.responses import JSONResponse
 
-    expected = f"Bearer {token}"
+    expected = f"Bearer {token}".encode("utf-8")
 
     class BearerAuth(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
             provided = request.headers.get("authorization", "")
-            if not secrets.compare_digest(provided, expected):
+            if not secrets.compare_digest(
+                provided.encode("utf-8", "surrogatepass"), expected
+            ):
                 return JSONResponse(
                     {"error": "unauthorized: Authorization: Bearer <token> required"},
                     status_code=401,
@@ -196,6 +198,13 @@ def _stderr_is_interactive() -> bool:
 
 def run_networked(mcp, transport):
     """Serve `mcp` over an authenticated HTTP transport ('sse'|'streamable-http')."""
+    from src.utils.mcp_sdk import IS_FASTMCP4
+
+    if IS_FASTMCP4:
+        msg = (f"The {transport} transport is not ported to FastMCP 4 yet. "
+               "Use stdio, or set DAVINCI_MCP_SDK=mcp1 to serve it on the v1 SDK.")
+        logging.getLogger(__name__).error(msg)
+        raise RuntimeError(msg)
     import uvicorn
 
     host = os.environ.get("DAVINCI_MCP_HOST") or mcp.settings.host or "127.0.0.1"
