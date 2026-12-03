@@ -2,6 +2,60 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.7.14 — Marker frames outside the timeline are flagged
+
+From #415.
+
+### Fixed
+
+- **`timeline_markers` no longer stays silent about marker frames outside the timeline.** Timeline marker frames count from the timeline start, but Resolve stores any number unvalidated, so an absolute frame (`GetStartFrame() + 60`) is accepted and read back as if it were fine. `get_all` now states `frame_convention` and lists any key outside the timeline in `out_of_range`, with `if_absolute_then_frame` when the key looks absolute; stored keys are returned unchanged. `add` still writes such a frame and returns a `warnings` entry, in dry runs too. The check uses the timeline's length, so relative markers on a timeline longer than its start offset are not flagged. The granular server's marker tools are unchanged.
+
+### Documentation
+
+- `docs/SKILL.md` states the marker frame convention and which calls are absolute.
+- `api_truth`: a `Timeline.AddMarker` entry. Placement was checked visually on Studio 21.0.0.48 (#66); the unvalidated storage was reported on Studio 21.2.1.
+
+### Validation
+
+- Seven new unit tests; some fail when the range check is replaced by a start-frame test. Full Python and advanced Node suites pass.
+- Not validated live. A headless run on Studio 19.1.3.7 failed before any marker was written: scripting calls returned None after a disposable project was created or loaded. Marker placement on 21.2.1 has not been confirmed.
+
+## What's New in v5.7.13 — Frame-capture errors name the page; the live harness tests the render route again
+
+From #414.
+
+### Fixed
+
+- **`timeline_frame` capture (`quality='frame'`, the default) names the page when it cannot export.** On the Fairlight and Deliver pages `ExportCurrentFrameAsStill` returns False and writes no file; the error used to say to put a video item under the playhead, which is not the cause there. It now names the page (category `precondition`) and points to the Edit, Cut or Color page, or to `quality='render'`, which works from any page and puts the page back. The route still switches no page. On other pages the advice is unchanged; both errors carry `page` in `state`.
+- **The live page-restore harness tests the route it was written for.** `tests/live_frame_capture_page_restore_validation.py` passed `quality='frame'`, which meant the single-frame render when it was written and has meant the `ExportCurrentFrameAsStill` route since 2026-10-21, so the render route went unexercised (noted in v5.7.12). Its page-restore and render-settings steps now pass `quality='render'` by name, and a new step runs the default route from every page and checks that it moves no page and changes no render settings. `tests/test_live_capture_harness_route.py` fails offline if the harness's route stops being the render route.
+
+### Documentation
+
+- `api_truth`: the `ExportCurrentFrameAsStill` entry records where it writes a frame (Edit, Cut, Color) and where it does not (Fairlight, Deliver), measured on Studio 19.1.3.7.
+
+### Validation
+
+- Two new export-route unit tests (they fail with the page branch removed) and the harness-route guard (it fails against the previous harness). Full Python suite (4589 tests, OK) and advanced Node suite (1296 tests, 0 failures); GitHub CI green on the PR, including Windows.
+- Live on Studio 19.1.3.7 (macOS): the corrected harness passed, render route and default route alike, and showed the new message on Fairlight and Deliver.
+
+## What's New in v5.7.12 — Render-route frame capture refuses when it cannot restore the render format
+
+From #413.
+
+### Fixed
+
+- **`timeline_frame` capture with `quality='render'` no longer leaves the project on the still format.** The capture switches the render format/codec to a still format and puts the prior value back afterwards. When `GetCurrentRenderFormatAndCodec` returned something that could not be put back (`'unknown'` with an empty codec, `None`, `{}`, or an exception), the capture rendered anyway, the restore failed, and the next render job inherited the still format. The readback is now validated before any render setting changes; when it is not restorable the capture refuses with `RENDER_SETTINGS_UNREADABLE`, points to `quality='frame'` (which changes no render settings), and changes nothing — no render-mode switch, no `SetRenderSettings`, no job, and no staging folder. The capabilities caveat says so.
+
+### Documentation
+
+- `api_truth` ledger: five entries measured on Studio 19.1.3.7 (macOS) — `Graph.GetToolsInNode`/`GetNumNodes` under-reporting OFX-only nodes, `ExportCurrentFrameAsStill` going stale after UI-only Color page grade edits, `SetClipProperty('IDT', …)` name validation, ACEScct IDT pass-through, and the render format/codec readback.
+
+### Validation
+
+- New unit tests cover the readback ordering and four unreadable-readback controls; the refusal tests fail against the previous server. Full Python suite (4585 tests, OK) and advanced Node suite (1296 tests, 0 failures); GitHub CI green on the PR.
+- Live on Studio 19.1.3.7 (macOS): the frame-capture page-restore harness run through the render route passed — every starting page restored and every queued job inherited the user's render format, folder, name and range. The refusal path itself is covered by unit tests only, since a live readback could not be made unreadable on demand.
+- `tests/live_frame_capture_page_restore_validation.py` now captures through `quality='frame'`, so it no longer exercises the render route its docstring describes, and its frame-route run fails on the Fairlight and Deliver pages and with no output folder on this build. That harness is unchanged by this release.
+
 ## What's New in v5.7.11 — Real source names removed from the repository
 
 Tests, comments and docs only; no tool behaviour changed.

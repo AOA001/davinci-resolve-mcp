@@ -11,7 +11,7 @@ Usage:
     python src/server.py --full       # Start the 377-tool granular server instead
 """
 
-VERSION = "5.7.11"
+VERSION = "5.7.14"
 
 import base64
 import os
@@ -3050,6 +3050,61 @@ def _marker_display_frame(tl, frame):
     if start and frame < start:
         return frame + start
     return frame
+
+
+def _timeline_marker_out_of_range(tl, frame) -> Optional[Dict[str, Any]]:
+    """Describe a timeline marker frameId outside the timeline, else None.
+
+    Resolve stores any frameId unvalidated (#415). The test is the timeline's
+    length, not its start frame: on a timeline longer than its start offset, a
+    relative frame at or past the start frame is a legitimate marker. None when
+    the bounds are unreadable or the timeline is empty, where nothing can be
+    told apart.
+    """
+    try:
+        frame = int(frame)
+        start = int(tl.GetStartFrame())
+        end = int(tl.GetEndFrame())  # exclusive
+    except Exception:
+        return None
+    length = end - start
+    if length <= 0 or 0 <= frame < length:
+        return None
+    out: Dict[str, Any] = {
+        "frame": frame,
+        "code": "MARKER_FRAME_OUT_OF_RANGE",
+        "timeline_length_frames": length,
+        "timeline_start_frame": start,
+    }
+    if start > 0 and start <= frame < end:
+        out["if_absolute_then_frame"] = frame - start
+        out["message"] = (
+            f"Marker frame {frame} is past the end of the timeline ({length} frames). "
+            "Timeline marker frames count from the timeline start; this one looks like "
+            f"an absolute frame that includes the start frame ({start}). If so, the "
+            f"intended marker frame is {frame - start}."
+        )
+    else:
+        out["message"] = (
+            f"Marker frame {frame} is outside the timeline (0..{length - 1}). "
+            "Timeline marker frames count from the timeline start."
+        )
+    return out
+
+
+def _timeline_markers_readback(tl) -> Dict[str, Any]:
+    """get_all payload: raw stored keys, plus any key outside the timeline."""
+    markers = tl.GetMarkers()
+    out: Dict[str, Any] = {
+        "markers": _ser(markers),
+        "frame_convention": "relative_to_timeline_start",
+    }
+    if isinstance(markers, dict):
+        flagged = [_timeline_marker_out_of_range(tl, key) for key in markers]
+        flagged = [row for row in flagged if row]
+        if flagged:
+            out["out_of_range"] = flagged
+    return out
 
 
 def _playhead_absolute_timecode(tl, timecode):
@@ -17194,9 +17249,8 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
     # render is NOT given a CustomName (see the docstring), so the file comes
     # out under the project's own naming and cannot be picked out of a shared
     # folder by prefix; whatever appears in here is the frame.
-    base = _resolve_safe_dir(os.path.join(tempfile.gettempdir(), "resolve-frame-captures"))
-    folder = os.path.join(base, f"{STILL_STAGING_PREFIX}{_uuid.uuid4().hex}")
-    os.makedirs(folder, exist_ok=True)
+    # (The folder itself is made below, once the format/codec readback has
+    # passed, so a refused capture leaves nothing behind.)
 
     # Where the user is comes FIRST, before any render call. Issue #270: this
     # was read after GetCurrentRenderMode(), and that getter itself switches
@@ -17220,7 +17274,33 @@ def _playhead_frame_render(proj, tl, p: Dict[str, Any],
     try:
         original_fc = proj.GetCurrentRenderFormatAndCodec()
     except Exception:
-        pass
+        original_fc = None
+    # Fail closed when the prior format/codec cannot be read. The capture
+    # switches the project to a still format, and without a real value to put
+    # back the user's next render job inherits it. Observed on Studio 19.1.3.7
+    # (macOS): the capture rendered, then reported "restoring unknown/ failed"
+    # and left the project on jpg. Refuse before ANY render setting changes.
+    if not _render_format_codec_restorable(original_fc):
+        if original_page and original_page != "deliver":
+            try:
+                _restore_page(resolve, original_page, what="the refused render capture")
+            except Exception:
+                pass
+        return _err(
+            "quality='render' needs the project's current render format and codec "
+            "so it can put them back after the capture, and "
+            f"GetCurrentRenderFormatAndCodec returned {_ser(original_fc)!r}. "
+            "Nothing was changed.",
+            code="RENDER_SETTINGS_UNREADABLE", category="precondition",
+            remediation="Capture with quality='frame' (the default), which exports the "
+                        "viewer's frame with ExportCurrentFrameAsStill and changes no "
+                        "render settings. Or set a render format on the Deliver page "
+                        "and retry.",
+            state={"render_format_codec": _ser(original_fc)},
+        )
+    base = _resolve_safe_dir(os.path.join(tempfile.gettempdir(), "resolve-frame-captures"))
+    folder = os.path.join(base, f"{STILL_STAGING_PREFIX}{_uuid.uuid4().hex}")
+    os.makedirs(folder, exist_ok=True)
     # Render MODE is project state too, and it decides whether the capture can
     # work at all. In "Individual clips" mode (0) Resolve renders the WHOLE
     # clip under its own per-clip file naming, and the single-frame file this
@@ -17651,6 +17731,10 @@ def _playhead_frame_full(proj, tl, p: Dict[str, Any]):
 #: ~0.2 s for a 3840x2160 frame on Studio 19.1.3.7; the margin is for a cold
 #: cache or a slow volume, not for a call that already failed.
 _EXPORT_STILL_WAIT_SECONDS = 10.0
+#: Pages where ExportCurrentFrameAsStill returns False and writes nothing
+#: (Studio 19.1.3.7, three live runs, 2026-12-01). Media and Fusion fail
+#: earlier: they report no timeline playhead.
+_EXPORT_STILL_DEAD_PAGES = ("fairlight", "deliver")
 
 
 def _timeline_frame_of(tl, timecode) -> Optional[int]:
@@ -17813,12 +17897,33 @@ def _playhead_frame_export(proj, tl, p: Dict[str, Any], teardown: Optional[List[
             time.sleep(0.05)
             waited += 0.05
         if not os.path.isfile(path):
+            # The page is read only now, on the failure path: a plain getter,
+            # unlike GetCurrentRenderMode (which switches to Deliver).
+            page = None
+            try:
+                _r = get_resolve()
+                page = _r.GetCurrentPage() if _r else None
+            except Exception:
+                page = None
+            if page in _EXPORT_STILL_DEAD_PAGES:
+                # Measured on Studio 19.1.3.7: False and no file on every call
+                # from these pages, while Edit, Cut and Color wrote the frame.
+                # The route promises no page switch, so say so instead.
+                return _err(
+                    f"ExportCurrentFrameAsStill returned {exported!r} and wrote no file "
+                    f"on the {page.capitalize()} page, where it does not export a frame",
+                    code="EXPORT_FRAME_FAILED", category="precondition",
+                    remediation="Open the Edit, Cut or Color page and retry, or capture "
+                                "with quality='render', which works from any page and "
+                                "puts the page back.",
+                    state={"timecode": at_tc, "path": path, "page": page},
+                )
             return _err(
                 f"ExportCurrentFrameAsStill returned {exported!r} and wrote no file",
                 code="EXPORT_FRAME_FAILED", category="api_error",
                 remediation="Make sure a video item sits under the playhead, then retry, "
                             "or capture through a single-frame render with quality='render'.",
-                state={"timecode": at_tc, "path": path},
+                state={"timecode": at_tc, "path": path, "page": page},
             )
         # Read the playhead once more. A frame the transport ran past is not the
         # frame the caller named, and the file gives no way to tell.
@@ -22869,6 +22974,24 @@ def _render_codec_id(proj, fmt: str, codec: str, formats: Optional[Dict[str, Any
     except Exception:
         return codec
     return _render_codec_id_from_codecs(codecs, codec)
+
+
+def _render_format_codec_restorable(fc) -> bool:
+    """True when a GetCurrentRenderFormatAndCodec reading can be put back.
+
+    Both keys must be non-empty strings, and neither may be the placeholder
+    'unknown' (what a failed readback looked like on Studio 19.1.3.7, which
+    then made the restore fail and left the capture's format in place).
+    """
+    if not isinstance(fc, dict):
+        return False
+    for key in ("format", "codec"):
+        value = fc.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if value.strip().lower() in ("unknown", "none", "null"):
+            return False
+    return True
 
 
 def _canonical_render_format_codec(proj, fmt, codec):
@@ -29516,7 +29639,10 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
     Actions:
       add(frame|frame_id|frameId|timecode?, color?, name?, note?, duration?, custom_data?, dry_run?/dryRun?) -> {success, frame} or dry-run preview
         If frame/timecode is omitted, add uses the current playhead timecode.
-      get_all() -> {markers}
+        A frame outside the timeline is still written, with a warnings entry.
+      get_all() -> {markers, frame_convention, out_of_range?}
+        Keys are Resolve's own. out_of_range lists keys outside the timeline,
+        which a script that passed an absolute frame to AddMarker leaves behind.
       export_cue_sheet(color?) -> film-cues/v1 JSON; read-only picture-to-score handoff
       compare_cue_sheets(before, after, identity_map?, before_snapshot?, after_snapshot?) -> offline film-picture-changes/v1 with optional structural picture impact; no automatic reconform
       get_by_custom_data(custom_data) -> {markers}
@@ -29578,11 +29704,13 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
         marker, marker_err = _marker_add_payload(p, tl=tl, default_to_current=True)
         if marker_err:
             return marker_err
+        range_warning = _timeline_marker_out_of_range(tl, marker["frame"])
         if _explicit_bool_param(p, "dry_run", "dryRun") is True:
             return {
                 "success": True,
                 "dry_run": True,
                 "executed": False,
+                **({"warnings": [range_warning]} if range_warning else {}),
                 "would_change": {
                     "operation": "timeline_markers.add",
                     "frame": marker["frame"],
@@ -29593,9 +29721,12 @@ def timeline_markers(action: str, params: Optional[Dict[str, Any]] = None) -> An
                     "custom_data": marker["custom_data"],
                 },
             }
-        return _add_marker(tl, marker)
+        result = _add_marker(tl, marker)
+        if range_warning and result.get("success"):
+            result["warnings"] = [range_warning]
+        return result
     elif action == "get_all":
-        return {"markers": _ser(tl.GetMarkers())}
+        return _timeline_markers_readback(tl)
     elif action == "export_cue_sheet":
         try:
             return _export_film_cue_sheet(tl, color=p.get("color"))
@@ -29854,7 +29985,10 @@ def timeline_frame(action: str, params: Optional[Dict[str, Any]] = None) -> Any:
             "render_settings_caveat": (
                 "A project that has never had a render TargetDir keeps the capture's "
                 "temporary folder. Removing it would leave Deliver pointing at a "
-                "missing path, which raises Resolve's 'Render Path Inaccessible' dialog."
+                "missing path, which raises Resolve's 'Render Path Inaccessible' dialog. "
+                "quality='render' refuses up front (RENDER_SETTINGS_UNREADABLE) when "
+                "GetCurrentRenderFormatAndCodec cannot be read, rather than render and "
+                "leave the capture's format in place."
             ),
             "subtitles_included": False,
         }
