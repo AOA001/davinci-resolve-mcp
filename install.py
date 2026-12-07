@@ -37,7 +37,7 @@ from src.utils.update_check import (
 
 # ─── Version ──────────────────────────────────────────────────────────────────
 
-VERSION = "5.7.14"
+VERSION = "5.14.14"
 # Only hard floor: mcp[cli] requires Python 3.10+. There is no upper bound —
 # Resolve's scripting bridge loads into newer interpreters on recent builds
 # (Python 3.14 verified against Resolve Studio 20.3.2). Older Resolve builds
@@ -312,6 +312,20 @@ def find_resolve_paths():
             except ImportError:
                 discover_scripting_lib = None
             lib_path = discover_scripting_lib() if discover_scripting_lib else None
+
+    if api_path is None:
+        # The same for the scripting directory: the table names the default
+        # layouts, and the server's own lookup also follows the library to
+        # wherever this install keeps the rest.
+        env_api = os.environ.get("RESOLVE_SCRIPT_API")
+        if env_api and os.path.isdir(env_api):
+            api_path = env_api
+        else:
+            try:
+                from src.utils.platform import discover_scripting_api
+            except ImportError:
+                discover_scripting_api = None
+            api_path = discover_scripting_api(lib_path=lib_path) if discover_scripting_api else None
 
     return api_path, lib_path
 

@@ -2,6 +2,734 @@
 
 Release history for the DaVinci Resolve MCP Server. The latest release is summarized in the root README; older entries live here to keep the README focused.
 
+## What's New in v5.14.14 — Four more write locations are confined (security)
+
+### Security
+
+- **More caller-named write locations are confined.** v5.14.13 confined three actions. Four more wrote where the caller said, and a prompt-injected agent could use them to replace a file you can write:
+  - `media_pool_item(action="extract_frames")` `output_dir`. ffmpeg runs with `-y`, so a frame could replace any file named `frame_0000.jpg` in a chosen directory.
+  - `resolve_control(action="export_execution_report")` `path`.
+  - `fusion_comp(action="group_settings_splice_inputs")` `dest_path`.
+  - The correction actions' `clip_dir`: `update_shot_field`, `update_clip_field`, `revert_field`, `get_field_history` and `list_corrections` in `media_analysis`. An absolute `clip_dir` was used as is, so `corrections.json` was written, or read, anywhere.
+- **The rules:**
+  - `output_dir`, `path` and `dest_path` follow v5.14.13's output-root rule. The path must be absolute and inside an output root, symlinks and other users' directories are refused, and an existing file is replaced only with `overwrite=true`. `group_settings_splice_inputs` gains `overwrite`.
+  - `extract_frames` writes into a new subfolder of `output_dir`, so it never replaces a file that is already there.
+  - `clip_dir` must be a directory directly inside the project's `clips/` folder. It can be given as a path or by name; naming it was not possible before.
+- **How files are written:** the execution report, the corrections file and the spliced `.setting` file now go to an exclusively created temporary file and are moved into place. The corrections file and the splice used a predictable temporary name before, which a planted symlink could redirect.
+- **Behaviour change:**
+  - A refused location returns `OUTPUT_PATH_REFUSED`, and nothing is written.
+  - Leaving the location out keeps the previous default.
+  - `group_settings_splice_inputs` no longer replaces an existing `dest_path` without `overwrite=true`.
+
+Affected:
+
+| Location | Versions |
+|---|---|
+| `clip_dir` | 2.24.0 through 5.14.13 |
+| `dest_path` | 2.26.0 through 5.14.13 |
+| `extract_frames` | 2.35.1 through 5.14.13 |
+| `export_execution_report` | 2.207.0 through 5.14.13 |
+
+An advisory will be published.
+
+### Validation
+
+- New `tests/test_output_path_confinement_more.py`, 13 tests. For each location they check a refusal outside the root that writes nothing, a write inside the root, and `overwrite`. They also cover:
+  - `..`, symlink and absolute escapes from `clips/`, for reads as well as writes;
+  - `extract_frames` leaving an existing `frame_0000.jpg` alone.
+
+  11 of them fail on v5.14.13; the other 2 check that writing inside the root still works.
+- The existing option-like path refusal for `extract_frames` (#350) still comes first.
+- Not run live: no Resolve session was needed.
+
+## What's New in v5.14.13 — Three actions no longer write wherever the caller says (security)
+
+### Security
+
+- **Caller-named output paths are confined.** Three actions wrote to the path a caller named with no confinement and no refusal to overwrite. A prompt-injected agent could replace any file you can write, such as a shell profile or a project file, by naming it as the output. GHSA-8vh3-54gx-85jp fixed the same class in the advanced (Node) server. The three actions:
+  - `timeline(action="author_offline")` `output_path`;
+  - `media_analysis(action="mix_plan")` `output_path`, written with `ffmpeg -y`;
+  - `media_analysis(action="grade_loop")` `output_dir`.
+- **The rules,** in the new `src/utils/output_paths.py`, a port of the advanced server's output-root rule:
+  - The path must be absolute and resolve, after realpath, inside an output root.
+  - By default the roots are the system temp directory, `/tmp`, and an `outputs` folder in the analysis root. The analysis root itself is not a root, because it holds registries and analysis state. `DAVINCI_RESOLVE_MCP_OUTPUT_DIR` replaces the defaults.
+  - Symlinks at the destination, symlinked parents that leave a root, and directories owned by another user are refused.
+  - An existing file is replaced only with the new `overwrite=true`, and never if it has a second hard link.
+- **How files are written:** each file goes to a private temporary file beside the destination and is moved into place, so a symlink planted after the check is replaced rather than written through. `grade_loop` writes into a new subfolder of `output_dir`, so it never replaces a `.cube` that was already there.
+- **Behaviour change:**
+  - A path outside the roots now returns `OUTPUT_PATH_REFUSED`, and nothing is written.
+  - Leaving the path out keeps the previous default location.
+  - On macOS, `/tmp` is accepted alongside the system temp directory.
+
+Affected: 2.101.0 (grade_loop), 2.102.0 (mix_plan) and 2.103.0 (author_offline) through 5.14.12. An advisory will be published.
+
+### Validation
+
+- `tests/test_output_path_confinement.py`, 22 tests:
+  - **Helper:** inside and outside a root; `..` traversal; symlinked parent; symlink and dangling symlink at the destination; existing file with and without `overwrite`; hard link; relative, empty and NUL paths; directory kind; default roots exclude the analysis root; the atomic write replaces a late symlink and leaves nothing behind on failure; a vanishing component is a refusal.
+  - **Each handler:** refuses outside the root and writes nothing; writes inside the root; respects `overwrite`; writes through a staging file (mix_plan) or a fresh subfolder (grade_loop).
+
+  Six of the handler tests fail on v5.14.12.
+- Reviewed by a second model, which probed bypasses on macOS. These findings are fixed here:
+  - the analysis root as a default root;
+  - the post-check symlink window;
+  - hard links;
+  - `grade_loop` replacing existing children;
+  - an unhandled `OSError`.
+
+  Further unconfined write sites it listed are the next item.
+- Not run live: no Resolve session was needed.
+
+## What's New in v5.14.12 — `timeline_versioning` lists its actions in its schema
+
+### Fixed
+
+- **`timeline_versioning` now advertises its actions.** Every compound tool lists its valid actions as an enum in its `tools/list` schema, so a client can show them and an agent can pick one without guessing. `timeline_versioning` was the exception: it ended in a bare "Unknown action" error, which the generator that builds those lists can't read. Its schema took any string, and a wrong action got no hint. It now lists its twelve actions and names them when it gets a wrong one.
+- All 37 tools now advertise their actions.
+
+### Validation
+
+- `tests/test_tool_action_index.py`:
+  - every tool in `tools/list` advertises an enum;
+  - no decorated tool is missing from the index;
+  - `timeline_versioning`'s list equals the actions its code dispatches, so a new action cannot go unadvertised.
+
+  All three fail on v5.14.11.
+- Not run live: no Resolve session was needed.
+
+## What's New in v5.14.11 — Every action the server tells you to call exists
+
+### Fixed
+
+Several places told an agent to call an action that doesn't exist, so following the text produced "Unknown action".
+
+- **`grade_loop`'s apply manifest** said to apply the chosen LUT with `timeline_item_color(action='apply_lut')`. It now says `graph(action='set_lut')` with that action's real parameters: `source: 'item'`, track, item and node indices, and `lut_path`. It also notes that raw graph writes take no version snapshot, so take one first with `timeline_item_color(action='grade_version_snapshot')`.
+- **The colour-handoff prompt** called `render(action='list_render_presets')`. It now calls `render(action='list_presets')`.
+- **The frame-capture help** (`timeline_frame` and `docs/SKILL.md`) pointed raw-file frames at `media_analysis(action='extract_frames')`. That action is on `media_pool_item`.
+- **The `resolve-session` skill** called `project_manager(action='get_current_project')`. It now calls `get_current`, in every copy of the skill (`.agents`, `.claude` and the plugin).
+
+### Validation
+
+- `tests/test_action_references_resolve.py` checks every `tool(action='...')` string in `src/`, `docs/` and the agent skills against the generated action index. The three dead references in `src/` fail it on v5.14.10.
+- Not run live: no Resolve session was needed.
+
+## What's New in v5.14.10 — The npm package ships the scripts it runs
+
+### Fixed
+
+- **Offline interchange authoring works from an npm install.** The offline tier writes an importable DRT, OTIO or EDL file when Resolve cannot be scripted, for example on free 21.1. It runs `scripts/author_interchange.mjs`, but the package's `files` list didn't include that script. Every npx install reported the tier unavailable. It now ships.
+- **The control panel's advanced-server bridge ships too.** The panel runs `resolve-advanced/scripts/panel-bridge.mjs` for advanced-server features. The package left it out, so those features answered "panel bridge missing" from an npm install.
+
+### Validation
+
+- `tests/test_packaged_script_references.py` finds every script path under `scripts/` that the Python code runs and checks that a `package.json` `files` pattern covers it. Both missing scripts fail it on v5.14.9.
+- The packed-install smoke now checks offline authoring from the unpacked package: the tier must report available and write an EDL. On v5.14.9's file list it fails because the bridge script is missing. With this release it writes the file.
+- Not run live: no Resolve session was needed.
+
+## What's New in v5.14.9 — Two shots inside one second are both kept
+
+### Fixed
+
+- **Shots whose bounds round to the same second no longer overwrite each other.** A shot's id is derived from its clip and its start and end rounded to whole seconds. Two distinct shots that round the same way, for example 10.1–10.4 s and 9.6–10.4 s, got the same id, and the second replaced the first in the brain DB. Now the first keeps the rounded id, and any later shot in the same report that collides gets an id derived from its millisecond bounds. Frame-to-shot mapping uses the same ids.
+- **Ingest returns `shot_uuid_collisions`,** the number of shots that needed a millisecond id.
+- **Existing shots are not re-keyed.** A report with no collisions produces exactly the ids it did before, so stored relationships, embeddings and fields still match. Entries with identical bounds are still one shot.
+
+### Validation
+
+- `tests/test_shot_uuid_collisions.py`, five tests:
+  - two colliding shots both persist, and the first keeps today's id;
+  - collision ids are stable across a re-ingest;
+  - a report with no collisions keeps today's ids;
+  - identical bounds are one shot;
+  - a frame maps to the collided shot.
+
+  All five fail on v5.14.8. On v5.14.8 the colliding pair is stored as one row.
+- Not run live: no Resolve session was needed.
+
+### Dependencies
+
+- From Dependabot (#420):
+  - `sharp` 0.35.5 → 0.35.6, in both the root and `resolve-advanced`. The root manifest now matches `resolve-advanced`.
+  - `prettier` 3.10.1 → 3.10.2, a dev dependency in `resolve-advanced`.
+- Both lockfiles are rewritten in npm 10's format. Dependabot's newer npm added `libc` fields, and npm 10 removes them when it installs, so provisioning the advanced server rewrote its lockfile and the packed-install check failed. The locked versions are unchanged.
+
+## What's New in v5.14.8 — Re-analysing a clip keeps its shot relationships
+
+### Fixed
+
+- **Shot relationships survive re-ingest.** `ingest_report` deleted all of a clip's shot rows and inserted them again. `shot_relationships` is deleted in cascade with `shots` on both ends, so every `commit_vision`, deep-vision pass or re-analysis of a clip wiped all of its relationships, including human-confirmed ones. `plan_swap` ranks those relationships first. Shots are now updated in place. Only shots missing from the new report are removed, and only their relationships go with them.
+- **A report with no shot list leaves shots alone.** When a clip is re-analysed with host-chat vision still pending (or vision failed), its report has no shot descriptions. That used to count as "every shot is gone". Stored shots and their relationships are now kept, and the clip's shot count stays as it was. The later `commit_vision` re-attaches to the same shots.
+- **Ingest reports what happened to shots:** `shots_kept`, `shots_added`, `shots_retired`, `relationships_lost` (live relationships only; superseded history is not counted) and `shots_untouched`.
+- If shot indices shift or swap, kept shots are re-indexed without tripping the per-clip index constraint, and they keep their ids. Negative indices no longer collide with this.
+- Entries without a readable `shot_index` take their position in the list (1-based). They used to collapse onto index 0, so all but the last were dropped.
+- Two entries in one report with the same `shot_index`: the later one wins, as before.
+- Other shot-keyed tables (`subjective_fields`, `embeddings`, `frames`, `entity_appearances`) reference the shot id without a cascade. They were not affected by the old delete and are not affected now.
+
+### Recovery
+
+Relationships already lost to earlier re-ingests are not recoverable from the brain DB unless you have a backup of `_soul/timeline_brain.sqlite` from before the loss.
+
+### Validation
+
+- `tests/test_shot_upsert_keeps_relationships.py`, nine tests:
+  - an identical re-ingest;
+  - a removed shot;
+  - shifted and swapped indices;
+  - a report with no shot list, followed by the commit;
+  - negative stored and incoming indices;
+  - entries without an index;
+  - `created_at` preserved and superseded rows not counted;
+  - a changed description.
+
+  Eight of them fail on v5.14.7.
+- Reviewed read-only by a second model before release. Its findings are fixed here: a pending-vision re-ingest still wiped relationships; negative indices could raise or delete a kept shot; unindexed entries collapsed; superseded rows were counted.
+- Measured on a copy of a real project brain DB (34 shots, 13 relationships), re-ingesting its stored report once:
+  - v5.14.7: 13 relationships became 0;
+  - this release: all 13 kept.
+- Not run live: no Resolve session was needed.
+
+## What's New in v5.14.7 — The agent instructions say what the safety layer actually does
+
+### Fixed
+
+- **The workflow prompt no longer names a strict action that isn't strict.** It listed `timeline.delete_timelines` as refusing to run without an archive. That action is `media_pool.delete_timelines`, and it is confirm-token gated but not strict. The strict list is now built from the code that enforces it: `timeline.delete_track` and `timeline.delete_clips(ripple=True)`.
+- **The metric list matches what is measured.** The prompt and `docs/SKILL.md` listed `avg_performance_score` and `redundancy_score` as captured. Nothing captures them, so a declared edit on those metrics always had empty before/after values. The list is now read from `METRIC_CAPTURERS` (`clip_count`, `duration_seconds`, `gap_count`, `total_gap_seconds`), and the text says other names are recorded without values.
+- **"Every destructive op archives first" is corrected** in the prompt, `docs/SKILL.md`, the API coverage page and the `timeline_versioning` description. Actions that build a new timeline (`timeline.duplicate`, the `edit_engine` variant builders) and plan-only dry runs skip the archive. When the archive fails, a non-strict action still runs and its `_versioning` block says so. Nothing runs while the current timeline is an archive copy.
+- **The swap confirmation names the timeline it archives.** `execute_swap` archives the timeline that is current when you confirm, then switches to the plan's timeline and edits it. The warning used to say only "a timeline version is archived first". It now tells you to make the plan's timeline current before confirming.
+- **The edit-engine docs no longer promise stale-plan protection.** The plan fingerprint proves the plan file was not altered after it was saved. It does not detect a project that changed since planning, and the docs now say so.
+
+### Validation
+
+- `tests/test_workflow_prompt_matches_code.py`, seven tests:
+  - every strict action the prompt names is strict;
+  - the named non-strict action is not strict;
+  - the prompt's metric list equals `METRIC_CAPTURERS`;
+  - the archive exemptions equal the non-mutating set;
+  - no file claims the stale-plan guarantee;
+  - the swap text names the archived timeline;
+  - `docs/SKILL.md`'s strict and metric lists match the code.
+
+  The first six fail against the v5.14.6 text.
+- Not run live: no Resolve session was used.
+
+## What's New in v5.14.6 — Building a variant no longer adds a version of the timeline you started from
+
+### Fixed
+
+- **`edit_engine` `execute_selects`, `execute_tighten` and `execute_silence_ripple` no longer archive the current timeline.** Each builds a new timeline from a plan and leaves the current one unchanged, but the destructive hook archived the current timeline before each run anyway. Every variant you built added an `_archived_vNN` copy and a version row that recorded no edit, burying the versions that do. These three now skip the archive, as `timeline.duplicate` already does. They are still confirm-gated and still audited. The audit reason is `source_timeline_unchanged`, and the response's `_versioning` block says `archived: false` with the same reason.
+- **`execute_swap` is unchanged:** it edits the current timeline in place and still archives a version first.
+- The `edit_engine` tool description now says which actions archive.
+
+### Validation
+
+- `tests/test_variant_builders_no_archive.py`, four tests:
+  - each of the three builders adds no version row;
+  - each is audited with `source_timeline_unchanged`;
+  - they are still registered destructive;
+  - `execute_swap` still adds exactly one version.
+
+  The first two fail on v5.14.5.
+- Not run live: no Resolve session was used.
+
+## What's New in v5.14.5 — The audit log records calls that fail
+
+### Fixed
+
+- **A destructive compound action that raises now leaves a `failed` audit row.** The compound hook only wrote to `security-audit.jsonl` when the handler returned, so a call that reached Resolve and then raised left no row at all. The log was silent exactly when something broke. Each such call now writes one `status: "failed"` row whose `reason` is the exception type, and then the exception propagates unchanged. The granular hook already did this.
+- **The failure row keeps its context.** When the pre-edit archive had already failed, the row's reason ends in `; archive_failed`. When the raise happened while a confirm token was being issued, it ends in `; during_confirm_token_issue`. Media-pool rows carry `project_root` and `analysis_run_id`.
+- **A broken audit write never hides the real error.** In both the compound and granular hooks, the failure row is written inside its own guard. If the write itself fails, a warning is logged and the handler's original exception still reaches the caller.
+- Calls that return are audited exactly as before.
+
+### Validation
+
+- Eleven tests in `tests/test_hook_failure_audit.py`, covering:
+  - every hook path: timeline, media-pool, non-timeline write, pending confirm, and no project context;
+  - exactly one failed row per failed call;
+  - `project_root` carried through;
+  - `KeyboardInterrupt`;
+  - the archive-failed context;
+  - a failing audit write in both hooks;
+  - a returning handler.
+
+  Nine of them fail on v5.14.4.
+- Reviewed read-only by a second model before release. Its masking, context and test-gap findings are fixed here.
+- Not run live: no Resolve session was used.
+
+## What's New in v5.14.4 — ColorTrace keeps the grade you asked it to keep
+
+### Fixed
+
+- **`timeline_item_color(action="apply_trace_plan")` no longer replaces a grade when the new version was not created.** With `version_name`, each target clip gets a new grade version and the traced grade is applied there, leaving the previous version intact. When `AddVersion` returned False, the DRX was applied anyway, onto the version the caller had asked to preserve. Now that clip stops before the apply: it is listed under `failed` with `reason: "version_not_created"`, and its active grade is not touched. The rest of the batch continues.
+- **Re-runs still work.** `AddVersion` refuses a name that already exists, so a retry after a partial batch would otherwise fail every clip that got its version the first time. When `AddVersion` returns False but the clip's active version already has that name, the apply goes ahead there and the row says `version_reused: true`.
+- **The active version is read back.** After `AddVersion` succeeds, the clip's active version is read with `GetCurrentVersion`. If it is not the new version, the clip fails with `reason: "version_not_active"` and the active version's name, and the DRX is not applied. Names are compared as trimmed text, so a numeric `version_name` matches its readback.
+- **Each row says what was checked:** `active_version_before`, `version_added`, and `version_verified` (false when the build could not report the active version, in which case `AddVersion`'s result is used alone).
+- Calls without `version_name` are unchanged.
+
+### Validation
+
+- Seven new tests in `tests/test_apply_trace_plan.py`: refused `AddVersion`; a re-run onto an existing active version; a wrong active version after `AddVersion`; a matching active version; a numeric name; a batch where every clip fails (reasons, summary counts, page restored); and a call without `version_name`. Four of them fail on v5.14.3.
+- Reviewed read-only by a second model before release. Its re-run finding (a retry would hard-fail) and its wording, normalisation and reporting findings are fixed here.
+- Not run live: no Resolve session was used. `GetCurrentVersion` is in the bundled scripting API reference; its behaviour after `AddVersion` on 19.1.3.7 and 21.x was not re-measured here. Known and unchanged: the new version is always local (`AddVersion(name, 0)`), so a clip on a remote grade moves to a local version.
+
+## What's New in v5.14.3 — A failed archive is reported as failed
+
+### Fixed
+
+- **The pre-edit archive no longer reports success when it failed.** Before a destructive timeline edit, the server duplicates the timeline into the Archive bin. When that duplication failed, the result still said `archived: true`, so strict actions such as `timeline.delete_track` and ripple deletes ran with no archive, and the response claimed a version that did not exist. `archived` now follows the archive's real outcome.
+  - **Strict actions** refuse when the archive fails, as they were meant to.
+  - **Other actions** still run, and say so: `_versioning.archive_error` carries the reason and the audit log records `archive_failed`.
+  - **Resolve left on the archive copy.** Duplicating a timeline makes the copy current; if switching back then fails or raises, the next edit would land on the archive. In that case every action refuses, names the copy and the working timeline, and asks for a switch back. The same refusal applies when the current timeline is itself an archive copy, so a retry cannot archive the copy and then edit it.
+  - An archive attempt that raises is now treated as a failure (annotated and audited) instead of being passed over silently.
+
+### Validation
+
+- New `tests/test_archive_failure_honesty.py` (12 tests) drives the real hook with a project whose duplication fails, whose switch back fails, whose duplication raises after switching, and whose current timeline is an archive copy. Nine of the twelve fail on v5.14.2; the other three are success-path controls.
+- Reviewed read-only by a second model before release; its three real findings (raised archive, strict message on a left-on-copy failure, retry on the copy) are fixed here.
+- Not run live: no Resolve session was used. The failure modes are injected; how often `DuplicateTimeline` or the switch back fails in the field is not measured.
+
+## What's New in v5.14.2 — The scripting directory is found wherever the install keeps it
+
+v5.14.1 was tagged and never published: the release gate stopped it when a new test failed on the Windows CI cell. The cause was in how the candidate list was written out on a Windows host (macOS and Linux entries joined with backslashes), which affected the test and no install. This release is that work with the fix.
+
+### Fixed
+
+- **`Developer/Scripting` is searched for, not assumed.** The scripting library was already found wherever Resolve was installed; the scripting directory beside it was one fixed path per platform, plus the macOS app bundles. It is now an ordered search on every platform:
+  1. `RESOLVE_SCRIPT_API`, when it names a directory that exists. Unchanged.
+  2. The installer's system-wide location, in both spellings: `.../DaVinci Resolve/Developer/Scripting` and `.../DaVinci Resolve/Support/Developer/Scripting`. Windows has always used the second and macOS the first, and a macOS 21.2 install was reported with the second (#419, Murillo Alves). Both are tried on both, so a build that moves it either way is found without a new release. On Windows the base comes from `%PROGRAMDATA%`, then `%ALLUSERSPROFILE%`, then `%PROGRAMFILES%`.
+  3. The install the scripting library was found in. A Resolve on another drive or volume, or a Linux install outside `/opt/resolve`, brings its own directory with it.
+  4. On macOS, each app bundle. Unchanged.
+- **A directory that holds `Modules/DaVinciResolveScript.py` wins over one that only exists.** An uninstall can leave the system-wide directory behind empty, and it used to be chosen anyway.
+- **`setup` and `doctor` fall back to the same search** when the installer's own table of paths finds nothing.
+
+On a machine where the old path worked, the same path is chosen.
+
+### Validation
+
+- Tested with real folders for the macOS and Linux layouts and as path text for Windows; one test builds a Windows install from real folders and runs only on the Windows CI cell. After the v5.14.1 failure the candidate tests were also run locally with the module seeing Windows path rules. Both new rules were removed in turn to confirm the tests fail without them.
+- On this machine (macOS, installer build, Studio 19.1.3.7) the path chosen is unchanged and the server connects.
+- Not confirmed: the `Support` spelling on macOS 21.2, which is as reported. No machine here has that layout. Nothing was run on a real Windows or Linux install.
+
+## What's New in v5.14.0 — A command-line surface over the tools
+
+### Added
+
+- **`davinci-resolve-cli`** (also `davinci-resolve-mcp cli`), contributed by Murillo Alves in #419. It runs the 37 compound tools from a shell: `davinci-resolve-cli <tool> <action> --flag value`, with a JSON envelope on stdout, logs on stderr, and exit codes that say what happened (2 usage, 3 not connected, 4 not found, 5 blocked by a gate, 124 timeout). It is for an agent or a script already working in a terminal; the MCP server is unchanged.
+  - **Finding an action:** `tools`, `search <query>`, `<tool> --help`, `<tool> <action> --describe`, and `openapi` for an OpenAPI 3.1 export.
+  - **Keeping output small:** `--fields`, `--limit`, `--offset`, `--pick`.
+  - **Several steps in one process:** `batch` (a JSON array or NDJSON, with `--snapshot` and `--continue-on-error`) and `for-each` (one timeline-item action across a track's items).
+  - **Read-only looks at the running Resolve:** `inspect`, `capabilities`, `ai-status`, and `api methods <object>`, which lists the methods the connected build exposes.
+  - **The same gates as the server.** A CLI call runs the function an MCP call runs, so safe mode, confirmation tokens, the audit log and output-path confinement apply unchanged.
+- **`docs/guides/cli-agent-guide.md`**, served by the `knowledge` tool.
+
+### Changed on landing
+
+The contribution was adapted before release. What differs from the pull request:
+
+- **`api call` was removed.** It called any method on a raw Resolve handle with the caller's arguments, which goes around every gate above, and its only check was a list of name prefixes. `davinci-resolve-cli api call ...` now answers `RAW_API_CALL_NOT_OFFERED` and calls nothing. A test fails if `src/cli.py` ever calls a run-time-chosen method with arguments.
+- **It runs from the managed install.** The contributed entry point looked for a `venv` beside the package and fell back to `python3`, which in an npm install has none of the server's dependencies. `davinci-resolve-cli` now forwards to the launcher, which uses the managed install's Python as it does for the server. Run `npx davinci-resolve-mcp setup` once first; without the dependencies the CLI says so in JSON (`DEPENDENCIES_MISSING`) and prints no traceback.
+- **The prebuilt schema cache was dropped** (7,033 lines of generated JSON and the `refresh-schema` command). It was used only when its version equalled `package.json`'s, so it went stale on every release and nothing noticed. Listings are built from the server on each run, which takes under a second.
+- **Its tests run in the release gate.** They were pytest functions, which unittest discovery does not collect; they are unittest methods now.
+- **The guide no longer cites benchmark figures.** It says what the CLI does and when to prefer it.
+- **Not carried over:** the entry point's detection of a `Support/Developer/Scripting` API path for Resolve 21.2 on macOS. If that path is real it belongs in the connection layer, where the server would get it too; it could not be checked here.
+
+### Validation
+
+- The packed-install smoke now runs the packaged `davinci-resolve-cli` from a managed install and requires JSON back.
+- Live, read-only, on DaVinci Resolve Studio 19.1.3.7 (macOS): `inspect`, `capabilities`, `status`, `api methods`, `project_manager get_current` and `timeline_markers get_all` answered correctly, and `ai-status` reported that its methods are not on this build. Before the adaptation, a `project_manager delete` through the CLI wrote its audit row, which is the check that the gates apply.
+- Not run live: any mutating action after the adaptation, `batch`, `for-each`, and anything on Resolve 21.x. `ai-status` and the 21.2 method names in `capabilities` are as the contributor reported them.
+- Not run: the CLI on Windows or Linux, beyond what CI's suites cover.
+
+## What's New in v5.13.1 — The launcher waits out a lock that is being deleted on Windows
+
+### Fixed
+
+- **Several launchers starting together on Windows could fail with `EPERM ... .davinci-resolve-mcp-sync.lock`.** When one launcher removes an abandoned update lock, Windows keeps the file in a half-deleted state until its last handle closes: opening it is refused, and it reads as absent. The launcher took "refused, and no lock file" to mean the install directory was not writable and stopped at once. It now stops only when that state lasts 1.5 seconds; a lock that is merely on its way out is retried. An install directory that really is not writable still fails, 1.5 seconds later than before.
+
+### Validation
+
+- Found by the Windows CI cell: `test_many_launchers_meeting_a_dead_lock_leave_a_whole_install` failed once on the v5.13.0 commit, with one of 32 launchers reporting the error above, and passed on the same commit in the publish run. It is a timing race and was not reproduced on demand, so the fix is argued from the code and the error, not from a before-and-after run. The Windows cell passing on this release is consistent with the fix but does not prove it.
+
+## What's New in v5.13.0 — A ledger of live Resolve runs
+
+### Added
+
+- **`scripts/live_ledger.py`.** `run` executes the live scripts that are safe to batch against a running Resolve and appends one line per script to `docs/reference/evidence/live-runs.jsonl`: commit, server version, Resolve product and build, OS, script and outcome. `report` shows the latest result for each script on each Resolve build. `list` shows what would run and why. Until now a live result existed only in a release note or in someone's memory.
+- **`tests/live_manifest.json`** says what each of the 61 `tests/live_*.py` scripts touches. A plain run takes only scripts that read Resolve or work in their own disposable project. 47 scripts are `unreviewed` and never run unless named with `--only`; the suite fails when a live script has no entry.
+- **`DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT`** moves the default analysis root, which is otherwise `~/Documents/davinci-resolve-mcp-analysis`. An explicit `analysis_root` still wins.
+
+### Changed
+
+- **A live run keeps its bookkeeping to itself.** Each script runs with the analysis folder and the audit, operation and trace logs pointed at that run's directory under `logs/live-runs/`. A script that times out is killed and the batch stops there. A script that prints `SKIP` is recorded as skipped, not passed. `--dry-run` never starts Resolve.
+- **`tests/live_sync_event_validation.py` fails when it cannot delete its project.** It used to print the failed cleanup and exit 0.
+- **`fusion_keyframe_validation` is classed as writing to the open project.** It adds a tool and keyframes to the current timeline's Fusion comp and leaves them.
+
+### Fixed
+
+- **The offline suite no longer writes into `~/Documents/davinci-resolve-mcp-analysis`.** Tests that exercise a mutating action recorded their bookkeeping under the real default root, one mock-named folder per stand-in project. On the machine this was found on, 433 of 704 folders there were the suite's. The suite now sets the override, and a test fails if a run adds anything to the real folder. Folders already left behind are not removed: delete the ones named after test fixtures by hand.
+- **Two live checks failed on a freshly launched Resolve and passed on a used one.** Resolve registers some enum constants on its handle lazily: `AUDIO_SYNC_*` read `None` until a media pool has been fetched, and `SUBTITLE_*`, `AUTO_CAPTION_*` and `EXPORT_*` until a timeline has. The tools always hold those objects before they read the constants; `live_auto_sync_settings_check` and `live_enum_settings_check` did not. They now fetch them first, and the second skips when the open project has no timeline.
+
+### Validation
+
+- Live, on DaVinci Resolve Studio 19.1.3.7 (macOS), from a fresh launch on an empty project: `auto_sync_settings_check`, `color_grade_validation`, `marker_validation`, `playhead_timecode_validation`, `review_annotation_validation` and `sync_event_validation` passed in a default run, and `enum_settings_check` passed against a disposable project with a timeline. The project count was the same before and after, and nothing was added to the real analysis folder.
+- The lazy-constant behaviour was measured by relaunching Resolve and reading the constants after each call. It was measured on 19.1.3.7 only, and only with a newly created timeline; a timeline loaded from an existing project was not tried.
+- 54 of the 61 live scripts have no recorded run. Nothing here was run on Resolve 20 or 21, on Windows or Linux, or over the free-edition bridge.
+
+## What's New in v5.12.0 — Tools list their actions, and two tools become tables
+
+### Added
+
+- **Every compound tool advertises its actions in its schema.** 36 of the 37 tools now list their valid actions (790 names) as an enum on `action`, beside a plain string. A client or model can read what a tool does from the schema; any string is still accepted, so a wrong name reaches the server and gets its `Unknown action ... Valid actions: ...` reply and is not stopped by a client's schema validation. `timeline_versioning` keeps a plain string: its list cannot be read from the source as literals. The lists come from `src/utils/tool_action_index.py`, generated by `scripts/gen_tool_action_index.py`; the suite and CI fail when it is out of date.
+- **Action tables** (`src/utils/action_registry.py`). One `Action(...)` entry gives an action's handler, its required and optional parameters and what it returns. The dispatch, the valid-action list and the description a client is sent are built from the table, and a required parameter is checked before the handler runs.
+
+### Changed
+
+- **`project_manager_folders` and `gallery` are table-driven.** They are the pilot: an action on either is now named in one place where it was named in three (its branch, the unknown-action list, the docstring). The other 35 tools are unchanged.
+- **Two replies changed on `gallery`.** `set_current_album` shows `album_index` as optional, which it always was in the code (it defaulted to 0) though the description said required. `set_album_name` with no `name` and an out-of-range index now reports the missing name; it used to report the index.
+- **The guards that read actions out of `src/server.py` read tables too.** Converting a tool removes the `action == "x"` comparisons several safety checks relied on: the write-enforcement ratchet, the destructive-registry drift check, the native dry-run scan, the decorator pairing check and the read/write symmetry audit. Each now reads tables from source. A table has to be a literal for that to work, and one that is not is an error.
+
+### Validation
+
+- `tools/list` on the compound server went from 146,013 to 161,669 bytes with the action lists, about 11% more (roughly 3,900 tokens at four bytes each) on every connection. The descriptions already name the actions in prose, so this is partly a duplicate. It is one call in `src/server.py` (`_advertise_tool_actions(mcp)`) if the cost is not worth it.
+- For the two converted tools, each action went from three places in the tool's function to one. Their descriptions are the same text apart from the `album_index?` correction and leading indentation. Every action of both is tested against stand-in Resolve objects for the reply the if-chain gave.
+- The model-side benefit was not measured: no task evaluation was run, by choice. The numbers above are size and edit cost only.
+- Not live-tested: both tools were exercised against stand-ins, not Resolve.
+
+## What's New in v5.11.0 — The advanced server's tools list their actions
+
+### Added
+
+- **Each advanced tool advertises its actions in its schema.** Every tool took a free-text `action`, and the only list of valid ones was prose in the tool's description. The schema now carries the list as an enum, beside a plain string, so a client or model can read what the tool does. Any string is still accepted on purpose: with a bare enum the SDK rejects a wrong name before the server sees it, and the caller gets a generic validation error.
+- **An unknown action is answered with the right ones.** `Unknown fairlight action 'expand_bus'. Did you mean: expand_buses? Valid actions: ...` replaces `Unknown fairlight action: expand_bus`. The refusal happens before the tool runs. `capabilities` takes any action and is unchanged.
+- **`scripts/measure_tool_surface.py`** reports what both servers put in `tools/list`, per tool, and how many places in a compound tool's own function name each action.
+
+### Validation
+
+- Measured with the script. The compound server's `tools/list` is 146,013 bytes, of which 122,898 are tool descriptions (`timeline` alone is 21,548). The advanced server's went from 33,376 to 36,589 bytes with the action lists, about 10% more for 163 action names. Bytes, not tokens: divide by four for a rough token count.
+- A test holds each tool's list equal to the action names in that tool's own dispatch, for all 17 tools that have one. Another starts the server over stdio and checks a real `tools/list` and a real refusal. Node and Python suites pass.
+- Not checked: how clients other than the MCP SDK's own treat an `anyOf` on a property. The compound server already advertises `anyOf` properties, so this is not a new shape for clients of this project.
+- No Resolve behavior changed; live test not required.
+
+## What's New in v5.10.4 — AAF preview is tested on Windows
+
+### Changed
+
+- **The offline AAF preview tests run on every platform.** They stood in for Python with `/bin/sh` scripts, which Windows cannot spawn, so seven tests were skipped there and the path that spawns the probe and reads its output had no Windows coverage. The stand-ins are now Node scripts run with the test process's own binary. The probe gained an in-process override for tests to make that possible; there is no environment variable for it, since choosing the probe script from the environment would be a way to run arbitrary code as the probe. One test still uses a shell stand-in, on POSIX only, to cover `AAF_PROBE_PYTHON` itself.
+
+### Validation
+
+- Node suite passes locally with none of the AAF tests skipped. Whether they pass on Windows is what this release's CI run shows; that cell is required, so a failure there blocks the publish.
+- The real probe (`aaf_probe.py` under a real Python with `pyaaf2`) is still not run in CI on any platform; these tests cover everything around it.
+- No Resolve behavior changed; live test not required.
+
+## What's New in v5.10.3 — The method counts agree with the coverage ledger
+
+### Fixed
+
+- **`docs/SKILL.md` and the server's docstring said 336 methods covered and 331 live-tested.** The coverage page's method table has 361 rows, 349 of them tested, which is what the README and the page's own totals say. `SKILL.md` is what the `knowledge` tool serves as the tool reference, so an agent asking was told the older figures. It also listed five untested methods where there are twelve; it now gives the figures and points to the ledger for the list and the reasons.
+
+### Validation
+
+- The count guard now counts the rows of the method table and checks the page's own totals, `docs/SKILL.md`, the server docstring and the README against that count. It fails on the previous text. Full Python suite passes.
+- No Resolve behavior changed (documentation only); live test not required.
+
+## What's New in v5.10.2 — Every CI cell is required
+
+### Changed
+
+- **The macOS Python job and the advanced server's suite on Windows now block a publish when they fail.** They were added in v5.9.3 as non-blocking cells, because neither platform had ever run those suites, and both failed on every run through v5.10.0. With v5.10.1's fixes both passed in full on two runs, so the `continue-on-error` marks are removed. No cell in the CI workflow is forgiven any more.
+
+### Validation
+
+- macOS, both runs of v5.10.1: 4,779 passed, 0 failed, and the install-from-tarball check ran there for the first time (116 packages at their locked versions). Before v5.10.1 the job failed on each of the four runs checked, on the same 3 control-panel tests in the two whose logs were read. The only change to that code path was removing the reverse-DNS lookup between bind and listen, which is what identifies the lookup as the cause.
+- Windows, both runs of v5.10.1: 1,256 passed, 0 failed, 68 skipped, against 15 failures before. Seven of the skips are the AAF tests that stand in for Python with a `/bin/sh` script, so offline AAF preview is still not exercised on Windows.
+- `tests/test_ci_matrix.py` now fails if any `continue-on-error` is added to the workflow without being listed. Full Python suite passes.
+- No Resolve behavior changed (CI workflow only); live test not required.
+
+## What's New in v5.10.1 — Fixes found by running CI on macOS and Windows
+
+### Fixed
+
+- **The control panel starts listening without waiting on a DNS lookup.** Python's standard HTTP server looks its bind address up by name between binding the port and listening on it, and the panel inherited that. On a machine where that reverse lookup is slow, the panel sat bound but refusing connections, and the launcher, which waits four seconds, reported "Control panel did not start accepting connections". The panel no longer makes the lookup.
+- **`media.relink_manifest` keeps one separator style.** Moving a path between systems swapped only the mapped prefix, so a macOS project relinked to a Windows volume produced `D:\media\new/A001C001.mov`. The rest of the path now takes the separators of the root it is moved under, in both directions.
+- **`media.relink_manifest` matches a prefix only at a folder boundary.** A mapping from `/Volumes/RAID` also claimed `/Volumes/RAID2/...` and rewrote it to a path under the wrong volume.
+- **Offline AAF preview finds Python on Windows.** The probe looked for `venv/bin/python` and then `python3`. On Windows it now looks for `venv\Scripts\python.exe` and then `python`, and on every platform it checks `.venv` as well as `venv`.
+
+### Changed
+
+- **Tests that could not run on Windows.** Six built fixture paths from a URL's `pathname`, which gives `D:\D:\...` there. Seven stand in for Python with `/bin/sh` scripts and are skipped on Windows with that reason. One fixture leaves out a newline file name and symlinks on Windows and keeps the rest.
+
+### Validation
+
+- These came from the two CI cells added in v5.9.3 that report without blocking: the macOS Python job (the same 3 failures on every run) and the advanced server's suite on Windows (15 failures on its first runs).
+- The DNS lookup is the likely cause of the macOS failures, not a measured one: on a developer Mac the lookup takes 0.04 s and the panel listens 0.24 s after it is spawned. A new test makes the lookup take 8 seconds and checks the panel listens at once. This release's CI run is the first evidence either way.
+- Nothing here has run on Windows. The AAF probe change has no test on any platform.
+- Both cells stay non-blocking until they have passed. Full Python suite and the Node suite pass locally.
+- No Resolve behavior changed; live test not required.
+
+## What's New in v5.10.0 — The advanced server writes only inside its output root
+
+### Security
+
+- **The advanced server's output paths are confined (GHSA-8vh3-54gx-85jp).** Its file-authoring tools passed a caller-chosen `outputPath`, `outPath`, `output`, `outDir` or `emitDir` straight to the filesystem, with no check of where it pointed and no refusal to replace an existing file. An agent steered by content it read (an EDL, an XML turnover, clip metadata) could overwrite any file the user can write. Every such argument in `drp`, `drt`, `drx`, `editorial`, `fusion`, `conform`, `offline_ref`, `color_trace` and `audio` now has to resolve inside an output root: the system temp directory by default, or the directories listed in `RESOLVE_ADVANCED_OUTPUT_DIR`. Both sides are compared after resolving symlinks, an existing symlink at the destination is refused, and on macOS and Linux a directory between the root and the destination must belong to the current user. Reported by Kyosuke Yanagisawa (ZetaX Inc.).
+
+### Changed
+
+- **Existing files are not replaced unless the call passes `overwrite: true`.** New files are created exclusively. Batch emitters (`outDir`, `emitDir`) still name and replace their own files inside their confined directory.
+- **`offline_ref` `set`/`clear` need an `outputPath`.** They used to rewrite the source in place when it was left out. In-place now means passing the source's own path with `overwrite: true`, and the backup goes to the first free `<file>.bak`, `.bak.1`, ... instead of replacing an older one. No backup is written when the source is left untouched.
+- **If you write outputs outside the temp directory, set `RESOLVE_ADVANCED_OUTPUT_DIR`** in the server's environment (absolute paths, separated by `:`, or `;` on Windows). The refusal message names the roots in force.
+- Library callers (`import ... from 'davinci-resolve-advanced-mcp'`) are unaffected: the confinement sits at the MCP tool boundary. The colour matchers now write their `.drx` files themselves instead of through the `drx` tool.
+
+### Fixed
+
+- **`audio` `split` passed an object where ffmpeg's output directory belonged**, so it could not have worked. It now takes `output` as the segment directory (required, confined), and an `opts.prefix` that is not a plain file name is refused.
+
+### Validation
+
+- `resolve-advanced/test/output-root.test.mjs` covers the resolver (roots, traversal, symlinks, existing files, exclusive writes), the advisory's proof of concept through the tool and the MCP dispatch path, outDir/outPath confinement for library-written outputs, `offline_ref`, and two guards: no tool handler writes a file directly, and only reviewed library modules write at all. Putting the old unconfined write back fails the proof-of-concept test, the in-root test and the guard.
+- Tests that wrote fixed file names into the shared temp directory now use their own temp directories.
+- Advanced server suite: 1,257 pass, 0 fail, 64 skipped. Full Python suite: 4,712 tests pass (8 skipped).
+- No Resolve behavior changed (offline file authoring only); live test not required.
+
+## What's New in v5.9.4 — The new CI cells that pass are required
+
+### Changed
+
+- **Three of the cells added in v5.9.3 are now required.** Python 3.13 on Linux, the advanced server's suite on macOS, and the install-from-tarball check on Windows each passed their first two runs. A failure in any of them now blocks a publish.
+- **Two stay non-blocking, with what they report recorded in the workflow.** The macOS Python job passes 4,772 tests and fails the same 3 on both runs, all "Control panel did not start accepting connections within 4s". The advanced server's suite on Windows passes 1,231 and fails 15, across the AAF bridge tests, relink path prefixes, the nested-media symlink index, the nvm node-binary lookup, DRT/DRP container naming and two conform-QC ingest tests. Neither has been investigated: these are first results from platforms the suites had never run on, not regressions from this release.
+
+### Validation
+
+- The Windows install check also confirms v5.9.2's `npm.cmd` fix on a real Windows runner: the launcher provisioned the advanced server and all 116 packages were at their locked versions.
+- A forgiven failing cell did not block v5.9.3's publish, as intended; that is the first time the behaviour was observed rather than assumed.
+- `tests/test_ci_matrix.py` now lists every `continue-on-error` in the workflow. Full Python suite passes.
+- No Resolve behavior changed (CI workflow only); live test not required.
+
+## What's New in v5.9.3 — CI runs on macOS, and the Node suite on Windows
+
+### Added
+
+- **A macOS CI job.** macOS is where this server is developed and where most users run Resolve, and nothing ran there: the Python suite, the launcher's managed-install sync, and the install-from-tarball check now do.
+- **The advanced server's suite on Windows and macOS.** It had only ever run on Linux.
+- **Python 3.13 on Linux**, alongside 3.10 and 3.11.
+- **The install-from-tarball check on Windows**, which is the one path that makes the launcher spawn `npm.cmd`.
+
+### Changed
+
+- **The new cells report without blocking, for now.** The publish workflow requires the CI workflow to pass, and these platforms have never run these suites, so each new cell is marked `continue-on-error` until its first runs have been read. A cell forgiven this way still shows a green tick with the failure as an annotation, so "passing" has to be read from its log. Every job now has a timeout, because a forgiven job that hangs would still hold a publish open.
+
+### Validation
+
+- `tests/test_ci_matrix.py` pins each cell and the timeouts; all of its checks on the new cells fail against the previous workflow. Both workflows pass `actionlint` apart from two existing shellcheck warnings. Full Python suite passes.
+- The workflow itself cannot be run locally. This release's own CI run is the first time the new cells execute; what they report is not yet known.
+- No Resolve behavior changed (CI workflows only); live test not required.
+
+## What's New in v5.9.2 — The advanced server installs the dependency versions it was tested with
+
+### Fixed
+
+- **A managed install now gets pinned Node dependencies.** `npx davinci-resolve-mcp setup` provisions the advanced server with `npm install` in `resolve-advanced/`, and that directory's lockfile was not in the published package, so each machine resolved the dependency ranges on the day. Measured against today's registry, 24 of the 116 packages resolve to a different version than the lockfile holds. The lockfile is now published and synced, so the same command installs the locked versions.
+- **An upgrade re-installs when the dependencies changed.** The advanced server's `node_modules` is kept when the tree around it is updated, and "every dependency directory exists" was the whole test for "already provisioned", so an upgraded install would have kept the previous release's dependencies indefinitely. The launcher now records which lockfile the dependencies were installed from, and `setup` or `sync` installs again when the shipped one differs. If that install fails (offline, say), the dependencies already there keep working and it is retried next time.
+- **The two dependency manifests agree.** The advanced server's runtime dependencies are declared in the root `package.json` and in `resolve-advanced/package.json`, and had drifted: `@modelcontextprotocol/sdk` `^1.30.0` against `^1.32.2`, `fast-xml-parser` `^5.11.2` against `^5.12.1`. The root is raised to match, and a test fails when they differ.
+- **Provisioning on Windows passes a shell to npm.** `npm` is `npm.cmd` there, and current Node refuses to spawn a `.cmd` without one, so the launcher's dependency install would fail and setup fell back to registering an `npx` command.
+
+### Validation
+
+- The packed-install check compares what npm installed with the lockfile: 116 packages, all at their locked versions, and the lockfile unchanged afterwards. The re-install rule is tested with a stand-in npm (first install, unchanged lockfile, new lockfile, a record missing from an older install, a failed install); three of those five tests fail against the previous launcher. Full Python suite passes.
+- Not pinned, and now stated in the README: a plain `npm install davinci-resolve-mcp` and the `npx` fallback resolve the root ranges with no lockfile. A server launch never installs dependencies, so after an upgrade the new versions arrive at the next `setup` or `sync`. Running `python install.py` in a checkout is unchanged.
+- The Windows change was not run on Windows.
+- No Resolve behavior changed; live test not required.
+
+## What's New in v5.9.1 — A scripted version bump, and counts that have to agree
+
+### Added
+
+- **`scripts/bump_version.py` writes the version everywhere a release carries it.** One command sets `package.json`, the three `VERSION` constants, the README badges, the two translation lines and the plugin pins, regenerates `package-lock.json`, and says whether `CHANGELOG.md` has the entry. Each surface is found by its own pattern, and the script stops before writing anything if one is missing. `--check` reports whether they all agree. It keeps each file's line endings and refuses a prerelease version, which a badge and the release guard cannot carry. It does not write the changelog, README prose or translations.
+
+### Fixed
+
+- **Counts that contradicted themselves.** The API coverage page said 36 compound and 365 granular tools in its stats table and 37 and 390 in the next section. `src/server.py` logged "Starting full 377-tool granular server" on a server with 390 tools, and `docs/contributing.md` said 377 as well. The README badges (all three languages) said 93.6% live-tested above a table saying 349/361, which is 96.7%. All now say 37, 390 and 96.7%.
+- **The guard that should have caught them.** It checked that the right figure appeared somewhere in each file, which a stale figure beside it survives. It now requires every quoted figure of a kind to agree, in every file expected to quote it, and checks the badge against the table and the coverage page it links to.
+
+### Validation
+
+- This release's own bump was done with the script. The new count tests fail against the previous docs. Full Python suite passes.
+- Not resolved: `docs/SKILL.md` and the `src/server.py` module docstring say 336 methods covered and 331 live-tested, where the README and coverage page say 361 and 349. They may describe different baselines; left as they are until that is confirmed.
+- No Resolve behavior changed; live test not required.
+
+## What's New in v5.9.0 — The offline runner's apply plan names real actions
+
+### Fixed
+
+- **The advanced server's pipeline plans no longer tell an agent to make calls that fail or do the wrong thing.** For each Resolve stage the runner emits an `apply` contract: the live-server calls that carry the stage out. It claimed a 1:1 mapping and carried a note to verify it against the live server, which was never done. Of its eleven mappings three named an action that exists, and all three passed arguments the handler ignores. `media_pool.import_timeline` was sent `xml` and `pathMaps`; it reads `path` and `options`. `render.add_job` was sent the deliverables and their QC specs; it takes no settings and queued whatever render settings were current. The other eight (`media_storage.copy_verify`, `color_group.create`, `color_group.assign`, `timeline.auto_sync_audio`, `fairlight.route`, `fairlight.loudness`, `offline_ref.attach`, and a `noop`) do not exist under those names.
+
+### Changed
+
+- **Each action in the contract now says which server owns it and whether it can be called as written.** New fields: `server` (`live`, `advanced` or null), `executable`, `reason` (when not executable), `context` (what the plan knows that is not an argument) and `intent` (for a step with no real action, where `action` is null). `args` holds only keys the handler reads when the action is executable, and is empty otherwise. The stage carries `executable` (true only when every action is) and `version: 2`.
+- **What is executable today:** conform, when the plan names a timeline file on disk (`media_pool.import_timeline` with `path` and `options.importSourceClips`), and creating color groups (`project_settings.add_color_group`, one per name). The rest name the real action (`timeline_item_color.assign_color_group`, `timeline_item_color.safe_apply_drx`, `media_pool.auto_sync_audio`, `render.prepare_delivery_job`, and on the advanced server `offline_ref.set`, `media.ingest_verify`, `deliverable.loudness_qc`) and say what is missing: clip ids or timeline items only the open project has, a DRX an earlier stage has not produced yet, a named delivery target. Copying camera cards and routing Fairlight buses have no action on either server and say so.
+- **Deliver emits one step per deliverable**, with the QC spec that will check the rendered file in that step's `context.qc`, and gathers them on the stage as `qc`. `unmapped` is always a list of strings; an unknown stage sets `unknownStage` instead.
+- **Shape change for code that imports the library.** `APPLY_CONTRACT[stage]` is now a function of the stage config returning the actions, where it was an array of `{action, argsFrom}`. `CONTRACT_ACTIONS` and `CONTRACT_VERSION` are new exports. A plan stored in a pipeline database before this release has no `version`; its action names and arguments were never checked and it should be re-planned, not executed.
+
+### Validation
+
+- `tests/test_runner_apply_contract.py` is the verification the old note asked for. It loads the contract's declared actions, finds each in the server that owns it, and checks every argument an executable action sends is read in that action's own branch of the handler. It also asserts the old mismatches are ones it rejects. The Node tests check that everything the contract emits is declared, and that nothing declared is never emitted. Full Python suite passes.
+- Checked by reading the handlers, not by running a pipeline against Resolve: no stage was applied live. The two executable mappings pass arguments their handlers read; whether a given timeline file imports cleanly is a separate question.
+
+## What's New in v5.8.3 — One connect-or-launch decision for both servers
+
+### Fixed
+
+- **The granular server (`--full`) no longer launches Resolve on top of one that is already running.** When a connection attempt failed it started the application, whatever was already open. On a machine where only the free edition is running, which refuses external scripting by design, that opened Studio on every tool call. The compound server had this fixed; the granular server had its own copy of the code and never got the fix. Both now call one shared decision (`src/utils/resolve_acquire.py`): use a cached handle that still answers, else connect, and launch only when nothing is running. When Resolve is up but not answering, or it cannot be told whether it is up, nothing is launched and the log says why.
+- **The in-app bridge is found automatically on a machine without Blackmagic's scripting module.** With no `DaVinciResolveScript` and `DAVINCI_RESOLVE_BRIDGE` unset, both servers gave up before the step that falls back to a running bridge. So a free-edition-only machine reached the bridge only with the variable set, while the README and the server's own error message say none is needed. Both servers now always make the attempt.
+- **A launched Resolve cannot write into the MCP stream.** The launched process inherited the server's stdout, which is the JSON-RPC channel, and the Resolve binary logs when it is run directly (a headless launch, and every launch on Windows and Linux). Its stdout is now discarded.
+
+### Changed
+
+- **The granular server's launcher matches the compound server's.** It refuses to launch when the in-app bridge is requested (launching cannot start the bridge), honours `DAVINCI_RESOLVE_HEADLESS`, and finds the install through the same lookup instead of a second path table. Its connect step takes a lock.
+
+### Validation
+
+- Each decision case (running but not scriptable, state unknown, nothing running, live cached handle, dead cached handle) and each connect and launch rule is tested against both servers. With the previous granular module, 13 of those checks fail or error. The compound server's behaviour is unchanged apart from the two fixes above. Full Python suite passes.
+- Live, read-only, on Resolve Studio 19.1.3.7 (macOS) with Resolve already running: both servers' `get_resolve()` returned a handle and neither reached its launcher. Nothing in the project was touched.
+- Not live-tested: the cases that decide not to launch (Resolve up but refusing scripting, state unknown) and the launch itself, which were exercised with the connection, the detector and the launcher mocked. The bridge fallback on a machine with no scripting module was not reproduced on real hardware.
+
+## What's New in v5.8.2 — The server says when tools cannot be moved off the event loop
+
+### Fixed
+
+- **A mismatch with the MCP SDK is reported instead of ignored.** At startup the server rewrites each synchronous tool so its body runs in a worker thread; otherwise one slow Resolve call (or the up-to-60-second launch wait) freezes the connection, including the read loop. That rewrite reaches into private attributes of the SDK's tool objects, and when they were not the expected shape it returned without a word and left every tool running inline. `requirements.txt` allows any `mcp` 1.x, so an SDK minor could cause that with no change here. An unknown shape, or any tool left unwrapped, is now written to the server log and to stderr with the installed SDK version.
+- **A tool that could only be half-rewritten is put back.** If the function was replaced and the SDK then refused the matching flag, the tool was left as an async function the SDK believed was sync, and would have returned an un-awaited coroutine.
+
+### Validation
+
+- The tests now run the rewrite against a real `FastMCP` from the installed SDK (1.30.0 here; CI installs the newest 1.x) and check a rewritten tool runs off the event-loop thread, with the same call on an unrewritten tool as the control. They also check both servers register tools of the shape the rewrite needs. Full Python suite passes.
+- This reports a mismatch; it does not prevent one. Nothing stops an install from resolving a later SDK that does not fit.
+- No Resolve behavior changed; live test not required.
+
+## What's New in v5.8.1 — npm publish waits for the full CI run
+
+### Changed
+
+- **A release is published only after the whole CI workflow passes on the commit being published.** A `v*` tag used to run an import test and a handful of static guards and then publish, whatever state the branch was in; the full Python suite, the Node suite, the Windows job and the install checks ran on the branch push only, and nothing connected the two. `npm-publish.yml` now calls `ci.yml` and the publish job needs it.
+- **The commit is resolved once.** A dispatched publish can name a branch. CI and the publish job each checked out separately, so a push in between would have tested one commit and shipped the next. Both now use one resolved SHA.
+- **Publishing takes about one CI run longer** (roughly nine minutes). To re-publish an older tag, dispatch the workflow as of that tag (`gh workflow run "Publish npm package" --ref vX.Y.Z`), since the checks are loaded from the dispatching ref.
+
+### Validation
+
+- `tests/test_publish_gate.py` fails when the `ci` job, the `needs`, the shared commit, or the unconditional `ci` job is removed; two of its tests fail against the previous workflow. Both workflows pass `actionlint` apart from two existing shellcheck warnings. Full Python suite passes.
+- This release is the first to go through the gate, so its own publish is the test that a clean tag still publishes. That a failing tag is blocked has not been rehearsed: it would need a tag pushed on a deliberately broken commit.
+- No Resolve behavior changed (CI workflows only); live test not required.
+
+## What's New in v5.8.0 — The launcher updates the managed install only when it has to
+
+### Changed
+
+- **Launching no longer re-copies the managed install every time.** `server`, `setup`, `control-panel` and `batch` each deleted and re-copied the whole install before running, with no version check and no lock. The launcher now reads the installed version from its marker and copies on first use, on an upgrade, after an update that did not finish, when a shipped top-level item is missing, when the marker's version cannot be read or is not exactly this one, and always from a git checkout (its files change without its version changing). Launching at the installed version copies nothing.
+- **A launcher older than the install runs the newer install and leaves it alone.** A plugin pins the release it launches, so an older pinned launcher used to write its files over a newer install on every start. It now keeps the newer install, runs it, and says so on stderr. `npx davinci-resolve-mcp@<version> sync --force` is the way to put an older version back. Versions are compared in semver order, so a release candidate is older than its final.
+- **`doctor` does not rewrite an existing install.** It diagnoses, and used to replace the tree under a server that might be running from it. It now says when the installed version differs from the launcher's and when the last update did not finish. From a git checkout it still syncs first, since there the point is to check the code being worked on.
+- **`sync` is still the repair command**, and re-copies at the same version. `sync --if-needed` applies the rule a server launch uses.
+
+### Fixed
+
+- **Two clients starting together no longer break the install.** Updates run under a lock file, one launcher at a time; the others wait and then find the work done. Each item is copied beside its destination and renamed into place, with a copy-in-place fallback where a rename is refused; this is per item, not one atomic step for the whole install. The advanced server's provisioned `node_modules` is never moved. A lock whose holder has died, or has not confirmed it is alive for 90 seconds, is taken over; a launcher that finds its lock taken stops instead of carrying on, and releases a lock only if it still holds it.
+- **A first launch interrupted before its marker was written is recoverable.** The next launcher used to refuse the directory as "non-managed".
+
+### Added
+
+- `DAVINCI_RESOLVE_MCP_SYNC_COPY_ONLY=1` updates by copying in place instead of renaming, for filesystems where directory renames misbehave.
+
+### Validation
+
+- Six launchers started at once against one install, 50 rounds, on a 400-file stand-in package: the v5.7.20 launcher left a broken install in all 50 rounds (249 of 300 launches failed); this one in none.
+- 29 new launcher tests, covering each rule above, a lock lost part-way, an update that cannot write (provisioned dependencies survive and the next launch repairs it), and eight launchers meeting one abandoned lock. 10 of the first 14 written fail against the v5.7.20 launcher. Full Python suite passes.
+- Not covered: Windows rename behaviour beyond what CI runs, and the branch that falls back to copying after a rename is refused (the copy-only switch runs the same copy without the failed rename before it). From a git checkout several clients starting together still re-copy one after another.
+- Launchers from v5.7.20 and earlier know none of this: one of them sharing the directory still overwrites it on every start.
+- No Resolve behavior changed (the npm launcher only); live test not required.
+
+## What's New in v5.7.20 — Installs are checked from the packed tarball
+
+### Added
+
+- **`scripts/packed_install_smoke.py` installs from the npm tarball and checks the result.** It runs `npm pack`, unpacks the tarball, runs the packed launcher's `sync` into a temporary root, and then checks from that root alone: the knowledge corpus is whole and serves a workflow skill, the topic count matches the checkout's (less the two maintainer-only skills), `requirements.txt` arrived and still requires `pyaaf2`, and the advanced server answers `initialize` and `tools/list` with nothing but JSON on stdout. `--no-deps` skips the Node dependency install and the handshake so it can run offline.
+- **It runs in CI and in the publish workflow, before `npm publish`.** Every earlier install check started from a checkout, where a file missing from `package.json` `files` still exists; that is how v5.7.18 and earlier shipped without the workflow skills. The release process lists it with the other pre-tag checks.
+
+### Validation
+
+- Run against the v5.7.18 tarball, the script fails on the missing skills and `requirements.txt`; on this tree it passes with 39 topics, 12 workflow skills and 18 advanced tools. Its tests remove the skills directory, one skill, and `requirements.txt` from an unpacked package in turn and assert each is reported. Full Python suite passes.
+- No Resolve behavior changed (a test script and workflow steps only); live test not required.
+
+## What's New in v5.7.19 — The npm package ships the workflow skills and Python requirements
+
+### Fixed
+
+- **An npm install serves the workflow skills.** `.agents/skills` was in neither `package.json` `files` nor the launcher's sync list. `knowledge` builds its index from whatever is on disk and skipped the missing directory, so an install from npm served 27 of the 41 topics a checkout serves, with every workflow skill (`resolve-color`, `resolve-edit`, `resolve-rough-cut`, …) absent and no error. The 12 `resolve-*` skills now ship and sync. `house-style` and `release-check` stay out of the package, as they do in the plugin.
+- **An npm install gets offline AAF preview.** `requirements.txt` was also missing from both lists. `install.py` installs `pyaaf2` from it and skips the step when the file is absent, so `editorial.parse_interchange` on an `.aaf` refused on npm installs. The file now ships and syncs. Re-run `npx davinci-resolve-mcp setup` to install it into an existing venv.
+- **`knowledge` says when part of its corpus is missing.** `topics` adds `missing_corpus` (category, path and what to do) only when a corpus directory is absent, so a short list can be told from a complete one. An alias whose target was not shipped (`get("grading")` with no skills) returns `UNKNOWN_TOPIC` with that explanation; it used to raise a `KeyError` nothing caught.
+
+### Validation
+
+- New tests ask npm for the real packed file list and fail when an indexed skill, `requirements.txt`, or any sync item is not in it. They fail against the previous lists. Full Python suite passes (4,610 tests).
+- No Resolve behavior changed (packaging and the offline `knowledge` tool only); live test not required.
+
+## What's New in v5.7.18 — Plugin MCP servers pin their release
+
+For #412.
+
+### Fixed
+
+- **The plugin's MCP servers run the release they ship with.** `plugins/davinci-resolve-mcp/.mcp.json` launched `npx davinci-resolve-mcp` with no version, which the Claude plugin directory refuses because the package could change after review. Both servers now run `davinci-resolve-mcp@<this release>`, and plugin updates move the pin.
+
+### Validation
+
+- New `test_release_surface_drift` check fails when the pin lags `package.json`; it fails with the pin removed. Full Python suite passes.
+- No Resolve behavior changed (plugin packaging only); live test not required.
+
+## What's New in v5.7.17 — Plugin icon and listing contact
+
+For #412.
+
+### Added
+
+- **The Claude plugin has an icon.** `plugins/davinci-resolve-mcp/.claude-plugin/icon.png` (1024 px, with its `icon.svg` source) is a white node-graph glyph on a blue tile, and `plugin.json` points at it. The marketplace keeps the icon from the first submission, so it is in place before the plugin is listed.
+
+### Changed
+
+- **The plugin manifests list samuel@bradfordoperations.com as the contact**, in `.claude-plugin/marketplace.json` and both `plugin.json` files. The README and npm author lines are unchanged.
+
+### Validation
+
+- `claude plugin validate` passes; the missing-icon warning is gone (the remaining warning is the deliberately omitted `version`). Full Python suite passes.
+- No Resolve behavior changed (plugin packaging only); live test not required.
+
+## What's New in v5.7.16 — DRX parse no longer crashes the server on large grades
+
+From #417. Thanks to @tgrushka.
+
+### Fixed
+
+- **`drx` `parse` no longer crashes the server on large grades.** The reply included the parser's `_raw` debug tree, which on large grades made the reply too big to serialize, and the advanced server ran out of memory. The reply now leaves `_raw` out; nothing read it from the reply. The rest of the output is unchanged.
+
+### Validation
+
+- New advanced-suite test asserts `parse` leaves out `_raw`; it fails on the previous release. The contributor ran `parse` on 11 real grades on macOS: 3 crashed the server before, all 11 work now. Full Python and advanced Node suites pass; GitHub CI green on the PR, including Windows.
+- No Resolve behavior changed (offline `.drx` parsing); live test not required.
+
+## What's New in v5.7.15 — CDL import keeps every look when ids sanitize alike
+
+From #416. Thanks to @Dev-next-gen.
+
+### Fixed
+
+- **`drx` `cdl_io` no longer loses a look when two correction ids sanitize to the same name.** Each `.drx` is named after its correction id, with characters outside `[A-Za-z0-9_.-]` replaced by `_`, so ids such as `镜头01` and `场景01` (or `A001 C002` and `A001/C002`) both became `__01`. The second look overwrote the first, and both `grades` entries pointed at the same file. A name already taken in the same import now gets `_2`, `_3` and so on; imports without a collision produce the same names and paths as before.
+
+### Documentation
+
+- `docs/SKILL.md`: `timeline_markers` `add` on a frame that already holds a marker returns `success: false` and a `reason` (raised on #415).
+
+### Validation
+
+- New advanced-suite test runs the `cdl_io` handler on a two-correction CCC whose ids collide; it fails on the previous release. Full Python and advanced Node suites pass; GitHub CI green on the PR, including Windows.
+- No Resolve behavior changed (offline `.drx` authoring); live test not required.
+
 ## What's New in v5.7.14 — Marker frames outside the timeline are flagged
 
 From #415.

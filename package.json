@@ -1,6 +1,6 @@
 {
   "name": "davinci-resolve-mcp",
-  "version": "5.7.14",
+  "version": "5.14.14",
   "description": "NPM bootstrapper for the DaVinci Resolve MCP Server.",
   "license": "MIT",
   "author": "Samuel Gursky <samgursky@gmail.com>",
@@ -15,12 +15,13 @@
   "type": "module",
   "bin": {
     "davinci-resolve-mcp": "./bin/davinci-resolve-mcp.mjs",
-    "davinci-resolve-advanced-mcp": "./bin/davinci-resolve-advanced-mcp.mjs"
+    "davinci-resolve-advanced-mcp": "./bin/davinci-resolve-advanced-mcp.mjs",
+    "davinci-resolve-cli": "./bin/davinci-resolve-cli.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "adm-zip": "^0.6.0",
-    "fast-xml-parser": "^5.11.2",
+    "fast-xml-parser": "^5.12.1",
     "fzstd": "^0.1.1",
     "jszip": "^3.10.2",
     "zod": "^4.6.7",
@@ -30,25 +31,31 @@
     "better-sqlite3": "^11.10.0",
     "js-yaml": "^4.3.2",
     "pg": "^8.23.1",
-    "sharp": "^0.35.4"
+    "sharp": "^0.35.6"
   },
   "files": [
     "bin/",
     "src/**/*.py",
     "resolve-advanced/server/**/*.mjs",
     "resolve-advanced/server/**/*.py",
+    "resolve-advanced/scripts/panel-bridge.mjs",
     "resolve-advanced/vendor/**",
     "resolve-advanced/assets/**",
     "!resolve-advanced/vendor/conform-qc/__fixtures__/**",
     "resolve-advanced/package.json",
+    "resolve-advanced/package-lock.json",
     "resolve-advanced/README.md",
+    ".agents/skills/**/SKILL.md",
+    "!.agents/skills/house-style/**",
+    "!.agents/skills/release-check/**",
     "docs/**/*.md",
     "docs/reference/resolve_scripting_api.txt",
     "docs/reference/DaVinciResolveScript.pyi",
     "examples/**/*.md",
     "scripts/**/*.py",
-    "scripts/edit_subtitle_timeline.mjs",
+    "scripts/*.mjs",
     "install.py",
+    "requirements.txt",
     "README.md",
     "CHANGELOG.md",
     "LICENSE",

@@ -144,6 +144,10 @@ RUN_STATE_ENVS = {
     "DAVINCI_RESOLVE_MCP_UPDATE_STATE": "update-check.json",
 }
 
+#: `src.utils.media_analysis.ENV_ANALYSIS_ROOT`, repeated because this module
+#: must not import `src` before the guard is installed. A test keeps them equal.
+ANALYSIS_ROOT_ENV = "DAVINCI_RESOLVE_MCP_ANALYSIS_ROOT"
+
 #: The originals, kept for `uninstall`.
 _originals: dict = {}
 
@@ -493,6 +497,14 @@ def _guard_granular_server() -> None:
     # A handle cached before the guard ran is unreachable once `get_resolve` is
     # stubbed, but a test reading `common.resolve` directly would still find it.
     common.resolve = None
+    # Pinned for the same reason as on `src.server`: the real `get_resolve`
+    # (which a few tests put back on purpose) asks whether Resolve is running,
+    # and the answer must not depend on what the developer has open. Only
+    # `common` reads it, through the shared decision, so only `common` is set.
+    if hasattr(common, "resolve_is_running"):
+        _originals["granular_resolve_is_running"] = common.resolve_is_running
+        common._resolve_is_running_unpatched = common.resolve_is_running
+        common.resolve_is_running = _offline_resolve_is_running
 
     _originals["granular_rebound"] = rebound
     _originals["granular_common"] = common
@@ -504,6 +516,9 @@ def _unguard_granular_server() -> None:
         setattr(module, name, real)
     common = _originals.pop("granular_common", None)
     if common is not None:
+        real_detector = _originals.pop("granular_resolve_is_running", None)
+        if real_detector is not None:
+            common.resolve_is_running = real_detector
         setattr(common, _INSTALLED_FLAG, False)
 
 
@@ -712,6 +727,14 @@ def _redirect_run_state() -> None:
             continue  # An outer harness already chose a path; don't fight it.
         os.environ[name] = os.path.join(directory, filename)
         redirected.append(name)
+    # The analysis root too. Every mutating call records under the current
+    # project's folder there, and in a test the "project" is usually a Mock, so
+    # each run left folders named "mock-name-mock.getprojectmanager-..." in the
+    # developer's real ~/Documents: 433 of them on one machine by the time
+    # anyone looked. Same rule as above: an outer harness's choice stands.
+    if not os.environ.get(ANALYSIS_ROOT_ENV):
+        os.environ[ANALYSIS_ROOT_ENV] = os.path.join(directory, "analysis")
+        redirected.append(ANALYSIS_ROOT_ENV)
     _originals["_run_state_dir"] = directory
     _originals["_run_state_envs"] = redirected
 

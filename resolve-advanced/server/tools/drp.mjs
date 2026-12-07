@@ -12,6 +12,7 @@
  */
 
 import fs from 'node:fs/promises';
+import { writeToolOutput, resolveOutputPath, wantsOverwrite } from '../output-root.mjs';
 import { z } from 'zod';
 import { drp } from '../libs.mjs';
 import { decodeGroupGrades } from '../group-grade-read.mjs';
@@ -159,16 +160,26 @@ const S = {
 
 // Ops that take (drpPath, opts) and return { buffer,...accounting }. We strip
 // the buffer from the response after writing it.
-async function writeOp(fnName, drpPath, opts, outputPath) {
+async function writeOp(fnName, drpPath, opts, outputPath, args) {
   const gen = drp();
   if (typeof gen[fnName] !== 'function') return { error: `drp-format does not expose ${fnName}` };
   const res = await gen[fnName](drpPath, opts);
-  await fs.writeFile(outputPath, res.buffer);
+  outputPath = await writeToolOutput(outputPath, res.buffer, { field: 'outputPath', args });
   return { outputPath, bytes: res.buffer.length, ...res, buffer: undefined };
 }
 
 export const drpTool = {
   name: 'drp',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'create_empty_project', 'assemble_timeline', 'add_media_clip', 'place_fusion_title',
+    'place_generator', 'place_transition', 'move_clip', 'delete_clip', 'trim_clip', 'trim_clip_head',
+    'split_clip', 'ripple_timeline', 'relink_media', 'repoint_media', 'inject_grades', 'diff',
+    'extract_lut_refs', 'extract_node_graphs', 'list_nested', 'read_nested', 'read_nested_titles',
+    'set_nested_title_text', 'relayout_node_graphs', 'extract_group_grades',
+  ],
   description:
     'DaVinci Resolve project (.drp) authoring + editing — offline, no Resolve required. Actions: create_empty_project, assemble_timeline, add_media_clip, place_fusion_title, place_generator, place_transition, move_clip, delete_clip, trim_clip, trim_clip_head, split_clip, ripple_timeline, relink_media, repoint_media, inject_grades, extract_node_graphs, relayout_node_graphs (whole-project "Cleanup Node Graph" on an exported .drp — every node graph the project carries: every LOCAL version of every clip, remote versions, group pre/post, timeline-level; scoped by timeline/track/clip id/name/media/frame range/clip position/color group/version/node count/node label; grade content byte-preserved, HasCorrection untouched, dry-run report + read-back verify; round trip: project_manager.export_project → relayout_node_graphs → project_manager.import_project as a sibling project), extract_group_grades, diff, extract_lut_refs, list_nested, read_nested, read_nested_titles, set_nested_title_text.',
   async handler({ action, args }) {
@@ -177,83 +188,85 @@ export const drpTool = {
     if (action === 'create_empty_project') {
       const p = S.create_empty_project.parse(args);
       const res = await gen.createEmptyProject({ timelineName: p.timelineName });
-      await fs.writeFile(p.outputPath, res.buffer);
+      p.outputPath = await writeToolOutput(p.outputPath, res.buffer, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: res.buffer.length, timelineName: res.timelineName, startFrame: res.startFrame };
     }
     if (action === 'assemble_timeline') {
       const p = S.assemble_timeline.parse(args);
       const res = await gen.assembleTimeline(p.spec);
-      await fs.writeFile(p.outputPath, res.buffer);
+      p.outputPath = await writeToolOutput(p.outputPath, res.buffer, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: res.buffer.length, timelineName: res.timelineName, startFrame: res.startFrame };
     }
     if (action === 'add_media_clip') {
       const p = S.add_media_clip.parse(args);
       const res = await gen.addMediaClip({ mediaFile: p.mediaFile, spec: p.spec, timelineName: p.timelineName, durationFrames: p.durationFrames });
-      await fs.writeFile(p.outputPath, res.buffer);
+      p.outputPath = await writeToolOutput(p.outputPath, res.buffer, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: res.buffer.length, timelineName: res.timelineName, mediaFile: res.mediaFile };
     }
 
     if (action === 'place_fusion_title') {
       const p = S.place_fusion_title.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('placeFusionTitle', drpPath, opts, outputPath);
+      return writeOp('placeFusionTitle', drpPath, opts, outputPath, args);
     }
     if (action === 'place_generator') {
       const p = S.place_generator.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('placeGenerator', drpPath, opts, outputPath);
+      return writeOp('placeGenerator', drpPath, opts, outputPath, args);
     }
     if (action === 'place_transition') {
       const p = S.place_transition.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('placeTransition', drpPath, opts, outputPath);
+      return writeOp('placeTransition', drpPath, opts, outputPath, args);
     }
     if (action === 'move_clip') {
       const p = S.move_clip.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('moveClip', drpPath, opts, outputPath);
+      return writeOp('moveClip', drpPath, opts, outputPath, args);
     }
     if (action === 'delete_clip') {
       const p = S.delete_clip.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('deleteClip', drpPath, opts, outputPath);
+      return writeOp('deleteClip', drpPath, opts, outputPath, args);
     }
     if (action === 'trim_clip') {
       const p = S.trim_clip.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('trimClip', drpPath, opts, outputPath);
+      return writeOp('trimClip', drpPath, opts, outputPath, args);
     }
     if (action === 'trim_clip_head') {
       const p = S.trim_clip_head.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('trimClipHead', drpPath, opts, outputPath);
+      return writeOp('trimClipHead', drpPath, opts, outputPath, args);
     }
     if (action === 'split_clip') {
       const p = S.split_clip.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('splitClip', drpPath, opts, outputPath);
+      return writeOp('splitClip', drpPath, opts, outputPath, args);
     }
     if (action === 'ripple_timeline') {
       const p = S.ripple_timeline.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('rippleTimeline', drpPath, opts, outputPath);
+      return writeOp('rippleTimeline', drpPath, opts, outputPath, args);
     }
 
     if (action === 'relink_media') {
       const p = S.relink_media.parse(args);
       const res = await gen.relinkMedia(p.drpPath, { mappings: p.mappings });
-      await fs.writeFile(p.outputPath, res.buffer);
+      p.outputPath = await writeToolOutput(p.outputPath, res.buffer, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: res.buffer.length, relinked: res.relinked };
     }
     if (action === 'repoint_media') {
       const p = S.repoint_media.parse(args);
       const res = await gen.repointMedia(p.drpPath, { mappings: p.mappings });
-      await fs.writeFile(p.outputPath, res.buffer);
+      p.outputPath = await writeToolOutput(p.outputPath, res.buffer, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: res.buffer.length, relinked: res.relinked, specPatched: res.specPatched };
     }
 
     if (action === 'inject_grades') {
       const p = S.inject_grades.parse(args);
+      // The library writes the file itself: confine it first.
+      p.outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(args) });
       const report = await gen.injectGrades(p.drpPath, p.grades, { outputPath: p.outputPath });
       return { outputPath: p.outputPath, gradeCount: p.grades.length, bytes: report.bytes, clipsInjected: report.clipsInjected, misses: report.misses };
     }
@@ -301,10 +314,12 @@ export const drpTool = {
     if (action === 'set_nested_title_text') {
       const p = S.set_nested_title_text.parse(args);
       const { drpPath, outputPath, ...opts } = p;
-      return writeOp('setNestedTitleText', drpPath, opts, outputPath);
+      return writeOp('setNestedTitleText', drpPath, opts, outputPath, args);
     }
     if (action === 'relayout_node_graphs') {
       const p = S.relayout_node_graphs.parse(args);
+      const dryRun = p.dryRun === undefined ? !p.outputPath : Boolean(p.dryRun);
+      if (!dryRun && p.outputPath) p.outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(args) });
       return relayoutDrpNodeGraphs(p.drpPath, p);
     }
     if (action === 'extract_group_grades') {

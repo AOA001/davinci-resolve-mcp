@@ -78,6 +78,26 @@ def _ma():
     return media_analysis
 
 
+#: Kept shot rows are parked at (this - rowid) while a re-ingest re-indexes
+#: them. Far below any index a report can carry, so a parked row never
+#: collides with an incoming one.
+_PARKED_SHOT_INDEX_BASE = -(2 ** 40)
+
+
+def _shot_index(entry: Dict[str, Any], position: int) -> int:
+    """The entry's shot_index, or its 1-based position when absent or unreadable.
+
+    Falling back to 0 for every unindexed entry collapsed them onto one row.
+    """
+    raw = entry.get("shot_index")
+    if raw is not None and not isinstance(raw, bool):
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    return position + 1
+
+
 def shot_uuid_for(clip_uuid: str, start: Any, end: Any) -> str:
     """Stable shot id: clip + time region rounded to the nearest second.
 
@@ -93,6 +113,45 @@ def shot_uuid_for(clip_uuid: str, start: Any, end: Any) -> str:
     except (TypeError, ValueError):
         end_r = -1
     return _ma().short_hash(f"shot:{clip_uuid}:{start_r}:{end_r}", 12)
+
+
+def _millis(value: Any) -> int:
+    try:
+        return int(round(float(value) * 1000))
+    except (TypeError, ValueError):
+        return -1
+
+
+def shot_uuids_for_entries(clip_uuid: str, entries: List[Any]) -> Tuple[List[Optional[str]], int]:
+    """One uuid per entry (None for non-dicts), plus the number of collisions.
+
+    `shot_uuid_for` rounds to whole seconds, so two distinct shots inside one
+    second share a uuid and the second write replaced the first. The first
+    entry keeps the rounded uuid (existing shots keep their ids); a later
+    entry with different bounds that rounds to a taken uuid gets one derived
+    from millisecond bounds instead. Entries with identical bounds still share
+    a uuid: they are the same shot.
+    """
+    uuids: List[Optional[str]] = []
+    taken: Dict[str, Tuple[int, int]] = {}
+    collisions = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            uuids.append(None)
+            continue
+        start, end = entry.get("time_seconds_start"), entry.get("time_seconds_end")
+        base = shot_uuid_for(clip_uuid, start, end)
+        bounds = (_millis(start), _millis(end))
+        owner = taken.get(base)
+        if owner is None or owner == bounds:
+            taken.setdefault(base, bounds)
+            uuids.append(base)
+            continue
+        collisions += 1
+        uuid_ = _ma().short_hash(f"shot-ms:{clip_uuid}:{bounds[0]}:{bounds[1]}", 12)
+        taken.setdefault(uuid_, bounds)
+        uuids.append(uuid_)
+    return uuids, collisions
 
 
 def _flatten_fields(value: Any, prefix: str, out: Dict[str, Any]) -> None:
@@ -453,22 +512,63 @@ def ingest_report(
             (clip_uuid, _dumps(report), signature.get("signature_hash"), report.get("analyzed_at"), now),
         )
 
-        # Shots: rebuild rows, preserving created_at for stable shot_uuids.
+        # Shots: update in place, never delete-and-rebuild. shot_relationships
+        # cascades from shots on both ends, so the old DELETE-then-REPLACE wiped
+        # every relationship — confirmed and human ones included — on each
+        # commit_vision, deep-vision pass or re-analysis. Now only shots that
+        # are not in this report are deleted (their relationships go with
+        # them); every other shot row is updated and keeps its relationships.
         prior_shots = {
             str(r["shot_uuid"]): r
             for r in conn.execute("SELECT * FROM shots WHERE clip_uuid = ?", (clip_uuid,)).fetchall()
         }
-        conn.execute("DELETE FROM shots WHERE clip_uuid = ?", (clip_uuid,))
+        entry_uuids, shot_uuid_collisions = shot_uuids_for_entries(clip_uuid, shot_entries)
+        shot_plan: List[Tuple[Dict[str, Any], str, int]] = [
+            (entry, str(entry_uuids[position]), _shot_index(entry, position))
+            for position, entry in enumerate(shot_entries)
+            if isinstance(entry, dict)
+        ]
+        # A report with no shot list (vision still pending, failed, or never
+        # run) says nothing about shots: leave the stored ones alone rather than
+        # retiring them all and cascading their relationships away.
+        shots_untouched = not shot_plan
+        incoming_uuids = {s_uuid for _, s_uuid, _ in shot_plan}
+        relationships_lost = 0
+
+        def _retire_shot(shot_uuid: str) -> None:
+            nonlocal relationships_lost
+            relationships_lost += int(conn.execute(
+                "SELECT COUNT(*) FROM shot_relationships "
+                "WHERE (source_shot_uuid = ? OR target_shot_uuid = ?) AND superseded_at IS NULL",
+                (shot_uuid, shot_uuid),
+            ).fetchone()[0])
+            conn.execute("DELETE FROM shots WHERE shot_uuid = ?", (shot_uuid,))
+
+        if not shots_untouched:
+            for u in prior_shots:
+                if u not in incoming_uuids:
+                    _retire_shot(u)
+            # Kept shots may change shot_index. Park every remaining row far
+            # below any real index (rowid keeps them distinct) so the
+            # UNIQUE(clip_uuid, shot_index) constraint cannot trip mid-update.
+            conn.execute(
+                "UPDATE shots SET shot_index = ? - rowid WHERE clip_uuid = ?",
+                (_PARKED_SHOT_INDEX_BASE, clip_uuid),
+            )
         frame_to_shot: Dict[int, str] = {}
         subj_written = 0
         subj_skipped_human = 0
-        for entry in shot_entries:
-            if not isinstance(entry, dict):
-                continue
+        for entry, s_uuid, shot_index in shot_plan:
             start = entry.get("time_seconds_start")
             end = entry.get("time_seconds_end")
-            s_uuid = shot_uuid_for(clip_uuid, start, end)
             prior = prior_shots.get(s_uuid)
+            # Two entries sharing a shot_index: the later one wins, as the old
+            # INSERT OR REPLACE did. Only a different shot is removed.
+            for row in conn.execute(
+                "SELECT shot_uuid FROM shots WHERE clip_uuid = ? AND shot_index = ? AND shot_uuid != ?",
+                (clip_uuid, shot_index, s_uuid),
+            ).fetchall():
+                _retire_shot(str(row["shot_uuid"]))
             frame_indices = entry.get("frame_indices_used") or entry.get("frame_indices") or []
             if not isinstance(frame_indices, list):
                 frame_indices = []
@@ -479,16 +579,26 @@ def ingest_report(
             }
             conn.execute(
                 """
-                INSERT OR REPLACE INTO shots
+                INSERT INTO shots
                     (shot_uuid, clip_uuid, shot_index, time_seconds_start,
                      time_seconds_end, description, qc_flags_json,
                      frame_indices_json, extra_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(shot_uuid) DO UPDATE SET
+                    clip_uuid=excluded.clip_uuid,
+                    shot_index=excluded.shot_index,
+                    time_seconds_start=excluded.time_seconds_start,
+                    time_seconds_end=excluded.time_seconds_end,
+                    description=excluded.description,
+                    qc_flags_json=excluded.qc_flags_json,
+                    frame_indices_json=excluded.frame_indices_json,
+                    extra_json=excluded.extra_json,
+                    updated_at=excluded.updated_at
                 """,
                 (
                     s_uuid,
                     clip_uuid,
-                    int(entry.get("shot_index") or 0),
+                    shot_index,
                     start if isinstance(start, (int, float)) else None,
                     end if isinstance(end, (int, float)) else None,
                     entry.get("description"),
@@ -510,6 +620,16 @@ def ingest_report(
             )
             subj_written += stats["written"]
             subj_skipped_human += stats["skipped_human"]
+
+        if shots_untouched and prior_shots:
+            conn.execute("UPDATE clips SET shot_count = ? WHERE clip_uuid = ?",
+                         (len(prior_shots), clip_uuid))
+        final_uuids = {
+            str(r["shot_uuid"])
+            for r in conn.execute("SELECT shot_uuid FROM shots WHERE clip_uuid = ?", (clip_uuid,))
+        }
+        shots_kept = len(final_uuids & set(prior_shots))
+        shots_added = len(final_uuids - set(prior_shots))
 
         stats = _write_subjective(
             conn, "clip", clip_uuid, clip_subjective_fields(visual),
@@ -550,12 +670,12 @@ def ingest_report(
         # with a time-containment fallback (some commit paths don't record
         # which frame indices fed which shot).
         shot_intervals: List[Tuple[float, float, str]] = []
-        for entry in shot_entries:
+        for entry, uuid_ in zip(shot_entries, entry_uuids):
             if not isinstance(entry, dict):
                 continue
             s, e = entry.get("time_seconds_start"), entry.get("time_seconds_end")
             if isinstance(s, (int, float)) and isinstance(e, (int, float)):
-                shot_intervals.append((float(s), float(e), shot_uuid_for(clip_uuid, s, e)))
+                shot_intervals.append((float(s), float(e), str(uuid_)))
 
         def _shot_for_time(t: Any) -> Optional[str]:
             if not isinstance(t, (int, float)):
@@ -647,6 +767,12 @@ def ingest_report(
         "success": True,
         "clip_uuid": clip_uuid,
         "shot_count": len(shot_entries),
+        "shots_kept": shots_kept,
+        "shots_added": shots_added,
+        "shots_retired": len(set(prior_shots) - final_uuids),
+        "relationships_lost": relationships_lost,
+        "shots_untouched": shots_untouched,
+        "shot_uuid_collisions": shot_uuid_collisions,
         "subjective_fields_written": subj_written,
         "subjective_fields_preserved_human": subj_skipped_human,
         "transcript_words_written": words_written,

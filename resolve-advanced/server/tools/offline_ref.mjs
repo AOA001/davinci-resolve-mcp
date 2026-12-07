@@ -9,6 +9,7 @@
  */
 
 import { z } from 'zod';
+import { resolveOutputPath, wantsOverwrite } from '../output-root.mjs';
 import { getOfflineReferences, setOfflineReference, clearOfflineReference } from '../offline-ref.mjs';
 import { listInProject, linkInProject, unlinkInProject } from '../offline-ref-db.mjs';
 
@@ -16,7 +17,8 @@ const getSchema = z.object({ filePath: z.string().describe('Absolute path to a .
 
 const setSchema = z.object({
   filePath: z.string().describe('Absolute path to the source.drp/.drt'),
-  outputPath: z.string().optional().describe('Where to write (default: in place)'),
+  outputPath: z.string().describe('Where to write the patched file, inside the output root. To rewrite the source itself, pass its path with overwrite: true.'),
+  overwrite: z.boolean().optional().describe('Allow replacing an existing file at outputPath (default false)'),
   links: z
     .array(
       z.object({
@@ -27,12 +29,13 @@ const setSchema = z.object({
       }),
     )
     .describe('One or more link specs'),
-  backup: z.boolean().optional().describe('Write a.bak of the source first (default true)'),
+  backup: z.boolean().optional().describe('When rewriting the source in place, first copy it to a new <file>.bak[.N] (default true)'),
 });
 
 const clearSchema = z.object({
   filePath: z.string().describe('Absolute path to the source.drp/.drt'),
-  outputPath: z.string().optional(),
+  outputPath: z.string().describe('Where to write the patched file, inside the output root. To rewrite the source itself, pass its path with overwrite: true.'),
+  overwrite: z.boolean().optional(),
   timelineDbIds: z.array(z.string()).optional().describe('Timelines to unlink (by DbId)'),
   all: z.boolean().optional().describe('Unlink every timeline'),
   backup: z.boolean().optional(),
@@ -93,6 +96,12 @@ const unlinkDbSchema = z.object({
 
 export const offlineRefTool = {
   name: 'offline_ref',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'get', 'set', 'clear', 'list_in_project', 'link_in_project', 'unlink_in_project',
+  ],
   description:
     'Timeline Offline Reference Clip link — the source-viewer wipe/diff reference for conform QC (no scripting API exists). FILE path (plain XML in .drp/.drt): get, set, clear — but .drt-import remaps DbIds so the link may not connect. LIVE DB path (Sm2Timeline.OfflineClip; DbIds stable so it CONNECTS, project must be CLOSED): list_in_project, link_in_project, unlink_in_project — works on a SQLite disk database (projectDb/projectName) OR a PostgreSQL studio database (pass a `postgres` connection object). On Postgres the reference is PROJECT-SCOPED: pass an MCP-verified referenceDbId, or referenceName + referenceFolderRoot (any folder uuid in the target project) — a bare referenceName is refused because a shared DB collides clip names across projects.',
   async handler({ action, args }) {
@@ -102,11 +111,13 @@ export const offlineRefTool = {
     }
     if (action === 'set') {
       const p = setSchema.parse(args);
-      return setOfflineReference(p.filePath, { links: p.links, outputPath: p.outputPath, backup: p.backup });
+      const outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(p) });
+      return setOfflineReference(p.filePath, { links: p.links, outputPath, backup: p.backup });
     }
     if (action === 'clear') {
       const p = clearSchema.parse(args);
-      return clearOfflineReference(p.filePath, { timelineDbIds: p.timelineDbIds, all: p.all, outputPath: p.outputPath, backup: p.backup });
+      const outputPath = resolveOutputPath(p.outputPath, { field: 'outputPath', overwrite: wantsOverwrite(p) });
+      return clearOfflineReference(p.filePath, { timelineDbIds: p.timelineDbIds, all: p.all, outputPath, backup: p.backup });
     }
     if (action === 'list_in_project') {
       return await listInProject(listDbSchema.parse(args));

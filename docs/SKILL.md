@@ -327,7 +327,8 @@ Example trace shape returned by `resolve_control(action="get_execution_trace")`:
   Writes a Markdown or JSON audit report for a trace. The default destination is
   `logs/execution-reports/<execution_id>.md`; pass `format: "json"` for
   structured output, `include_steps: false` for a shorter summary, or
-  `overwrite: true` to replace an existing report.
+  `overwrite: true` to replace an existing report. A caller-named `path` must
+  be inside an output root (see "Where tools may write").
 - **`clear_executions(dry_run?)`**: Clears the in-memory execution trace buffer.
 - **`inspect_operation(tool?, target_action?, target_params?)`**: Evaluates operation risk
   level (`low`, `medium`, `high`, `critical`), destructive potential, confirmation
@@ -816,7 +817,9 @@ Key actions:
 - `topics(category?)` — the index: topic id, one-line summary, size, sections, and
   related topics. Categories: `workflow` (task playbooks: tighten a recording, build a
   rough cut, match a grade), `guide`, `kernel` (per-surface tool maps), `reference`
-  (exhaustive ledgers including this document), `repo` (contributing here)
+  (exhaustive ledgers including this document), `repo` (contributing here). The
+  response carries `missing_corpus` only when the install was packaged without part
+  of the corpus, so a short list can be told apart from a complete one
 - `get(topic, section?, inline?)` — the resolved prose. Natural aliases work
   (`"tighten"`, `"dead air"`, `"grading"`, `"conform"`). Referenced guides and kernels
   arrive inlined, so a client with no checkout of this repository still gets the
@@ -883,6 +886,22 @@ Resolve is unreachable, and `offline_fallback_capabilities` reports whether it c
 not-connected error carries an `offline_alternative` block naming it. Authoring a file
 does not complete a failed live operation — the timeline is not in a project until it is
 imported. See `docs/kernels/timeline-conform-interchange-kernel.md`.
+
+**Where tools may write** — a caller-named output path on `timeline.author_offline`
+(`output_path`), `media_analysis.mix_plan` (`output_path`), `media_analysis.grade_loop`
+(`output_dir`), `media_pool_item.extract_frames` (`output_dir`),
+`resolve_control.export_execution_report` (`path`) and
+`fusion_comp.group_settings_splice_inputs` (`dest_path`) must be absolute and resolve
+inside an output root. By default the roots are the system temp directory, `/tmp`, and the `outputs`
+folder in the analysis root (not the analysis root itself). `DAVINCI_RESOLVE_MCP_OUTPUT_DIR`
+(path-separator delimited) replaces them. Symlink escapes are refused. An existing file
+is replaced only with `overwrite=true`, and never if it has a second hard link. Files are
+written beside the destination and moved into place. `grade_loop` and `extract_frames`
+write into a new subfolder of `output_dir`. The correction actions
+(`update_shot_field`, `update_clip_field`, `get_field_history`, `revert_field`,
+`list_corrections`) take a `clip_dir` only if it is a directory directly inside the
+project's `clips/` folder, given as a path or by name. Leaving the path out keeps the default location. A refusal is
+`OUTPUT_PATH_REFUSED`.
 
 **Offline audio and image QC on `media_analysis`** — no Resolve connection required:
 `measure_loudness`, `mix_plan` / `mix_plan_capabilities` (dialogue-anchored rough mix
@@ -1374,10 +1393,14 @@ tighten, swap.
 Every loop is plan → confirm → execute. plan_* actions are dry-run by
 construction: they query the DB-canonical analysis store and return a
 per-decision rationale plus a stored `plan_id` (plans persist under
-`memory/edit_plans/` with a content fingerprint, so a stale plan cannot run
-against a changed project). execute_* actions require a `confirm_token`, run
-under the version-on-mutate hook, and return before/after duration and
-clip-count readback plus `brain_edits` rationale rows.
+`memory/edit_plans/` with a content fingerprint, which proves the plan file
+was not altered; it does not detect a project changed since planning).
+execute_* actions require a `confirm_token` and return before/after duration
+and clip-count readback plus `brain_edits` rationale rows. execute_selects,
+execute_tighten and execute_silence_ripple build a NEW timeline and archive
+nothing; execute_swap edits the plan's timeline in place and archives the
+timeline that is current at confirm time, so make the plan's timeline current
+first.
 
 - `plan_selects(min_select_potential?, max_duration_seconds?, max_shots?,
   timeline_name?, analysis_root?)` — ranks shots by deep-tier
@@ -1612,10 +1635,14 @@ through chat with the confirm-token gate.
 
 **`timeline_versioning`** — Version-on-mutate, archive, rollback, brain-edit history (C6).
 
-Every destructive timeline op (compound, captions, ripple delete, gap close,
-retime, marker batch, track add/delete, take swaps, color grade, etc.) auto-
-archives the working timeline to the `Archive` bin under an `analysis_run_id`
-before the mutation runs. This tool surfaces and controls that history.
+A destructive timeline op (compound, captions, ripple delete, gap close,
+retime, marker batch, track add/delete, take swaps, color grade, etc.) archives
+the current timeline to the `Archive` bin under an `analysis_run_id` before the
+mutation runs. Actions that build a new timeline and leave the current one
+unchanged (`timeline.duplicate`, `edit_engine` execute_selects /
+execute_tighten / execute_silence_ripple) and plan-only dry runs skip the
+archive; each response's `_versioning` block says whether a version was made.
+This tool surfaces and controls that history.
 
 Key actions:
 - `begin_run(label?, initiator?, analysis_run_id?)` — open a multi-step run.
@@ -1658,10 +1685,14 @@ Key actions:
 - `registry()` — cross-project brain-edits registry that lives at the analysis
   base root (one level above each project_root). Mirrors `analysis_registry.json`.
 
-**Strict mode** — `timeline.delete_timelines`, `timeline.delete_track`, and
+**Strict mode** — `timeline.delete_track` and
 `timeline.delete_clips(ripple=True)` REFUSE to run when the pre-mutation
 archive can't be created. Pass `strict=true` on any destructive op to opt in.
 This prevents catastrophic ops from proceeding when versioning is broken.
+`media_pool.delete_timelines` is confirm-token gated but not strict. Other
+destructive ops still run when the archive fails, and their `_versioning`
+block says `archived: false` with `archive_error`. No destructive timeline op
+runs while the current timeline is an `_archived_vNN` copy.
 
 **Action filtering** — `timeline_item.set_property(key='Notes')` and
 `timeline.set_clip_property(key='Notes'|'Comments')` bypass versioning because
@@ -1742,8 +1773,9 @@ the live timeline (using the metric vocabulary in `brain_edits.py`) and writes
 them to the `brain_edits` row. Without these, the edit is still logged but with
 null metric — gives history without requiring deliberate intent.
 
-Supported metrics: `duration_seconds`, `avg_performance_score`, `clip_count`,
-`gap_count`, `total_gap_seconds`, `redundancy_score`.
+Metrics captured live (`METRIC_CAPTURERS` in `brain_edits.py`):
+`clip_count`, `duration_seconds`, `gap_count`, `total_gap_seconds`. Any other
+metric name is recorded with null before/after values.
 
 **`timeline`** — Timeline operations: tracks, clips, import/export, generators.
 
@@ -1921,6 +1953,8 @@ are absolute, so subtract `GetStartFrame()` before passing one as a marker frame
 Resolve stores any number without checking it. `add` returns a `warnings` entry for
 a frame outside the timeline, and `get_all` lists such keys in `out_of_range`, with
 `if_absolute_then_frame` when the key looks like an absolute frame.
+A frame that already holds a marker is refused: `add` returns `success: false` and a
+`reason` saying a marker already exists at that frame.
 
 `export_cue_sheet(color?)` returns read-only `film-cues/v1` picture cues with
 relative integer frames, rational frame rate, seconds and production metadata.
@@ -1974,7 +2008,7 @@ Key actions: `capture(timecode?|frame?, quality?, max_width?, format?, timeline_
 Returns MCP image content, so a multimodal assistant can look at what Resolve is
 rendering — grade, Fusion, titles, transitions — rather than inferring it from
 metadata. (For the raw camera file instead, use
-`media_analysis(action="extract_frames")`.)
+`media_pool_item(action="extract_frames")`.)
 
 - `quality="frame"` (default) exports exactly that frame with
   `Project.ExportCurrentFrameAsStill`: frame-accurate, full resolution, about
@@ -2121,7 +2155,7 @@ Key actions: `add(clip_id, start_frame?, end_frame?)`, `get_count`,
 
 **`gallery`** — Gallery album management.
 
-Key actions: `get_still_albums`, `get_current_album`, `set_current_album(album_index)`,
+Key actions: `get_still_albums`, `get_current_album`, `set_current_album(album_index?)`,
 `create_still_album`, `create_power_grade_album`
 
 **`gallery_stills`** — Manage stills within an album. Requires Color page.
@@ -2238,7 +2272,7 @@ Key actions:
   `input_name`, `expression`
 - `group_settings_export(group_name, path, include_advisory?)` — write a
   `GroupOperator` to disk and return a parsed published-input summary
-- `group_settings_splice_inputs(source_path, template_path, dest_path?, source_group_name?, template_group_name?)` —
+- `group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?)` —
   replace one `.setting` file's `Inputs = ordered() { ... }` block with the
   matching block from another, preserving inner tools and outer structure;
   balanced-brace parser handles nested `UserControls`
@@ -2800,18 +2834,14 @@ timeline(action="get_items", params={"track_type": "video", "index": 1})
 
 ## API Coverage
 
-All 336 non-deprecated methods of the DaVinci Resolve Scripting API are covered.
-331 methods have been live-tested across Resolve 19.1.3 Studio and Resolve
-20.3.2 Studio. Five methods require infrastructure not available in typical
-setups:
-
-| Method | Requires |
-|---|---|
-| `ProjectManager.CreateCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.LoadCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.ImportCloudProject` | Resolve cloud infrastructure |
-| `ProjectManager.RestoreCloudProject` | Resolve cloud infrastructure |
-| `Timeline.AnalyzeDolbyVision` | HDR / Dolby Vision content |
+All 361 non-deprecated methods of the DaVinci Resolve Scripting API are covered,
+and 349 of them have been live-tested. The other 12 need something a typical
+setup does not have (Resolve cloud infrastructure, HDR / Dolby Vision content,
+an AI Extra) or were deliberately not run because they change session-wide
+state. The method-by-method ledger, the builds each was tested on, and the list
+of those 12 with the reason for each are in
+[API coverage](reference/api-coverage.md); the figures here are checked against
+it by `tests/test_doc_tool_counts.py`.
 
 The full API reference is in `docs/reference/resolve_scripting_api.txt`.
 

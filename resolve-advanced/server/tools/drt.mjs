@@ -17,6 +17,7 @@
  */
 
 import fs from 'node:fs/promises';
+import { writeToolOutput } from '../output-root.mjs';
 import { z } from 'zod';
 import JSZip from 'jszip';
 import { drt, drp } from '../libs.mjs';
@@ -221,6 +222,13 @@ function requirePathArg(args, key, action) {
 
 export const drtTool = {
   name: 'drt',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'parse', 'list_sequences', 'author', 'validate', 'inject_into_drp', 'assemble_from_interchange',
+    'assemble_project', 'assemble', 'extract_from_drp', 'downgrade',
+  ],
   description:
     'DaVinci Resolve Timeline (.drt) operations — offline, no Resolve required. Actions: assemble_from_interchange (EDL/OTIO/XML/AAF + sourceMap → IMPORTABLE RENDERING native .drt in one call; retimes AUTHOR — constant speed fwd/rev AND zero-speed freezes (EDL M2 000.0; render-proven frozen); cross-dissolves are AUTHORED when the cut abuts with handles both sides (render-verified on 19), else dropped with reason; audio events above lane A16 drop with a reason in audioLanesBeyondCeiling (flattened nested sequences can stack lanes to A40 — measured); fades AUTHOR across ALL FOUR formats (EDL BL legs, OTIO gap-adjacent Transitions, XMEML edge transitionitems, AAF filler-adjacent Transitions) and AAF overlap-consuming dissolves reconcile+author (CutPoint honored; before E93 they threw at the overlap gate) — BL legs become Solid Color generators and the fade a real clip-to-generator dissolve, luma-ramp render-verified, while Resolve\'s OWN EDL importer drops BL dissolves silently; ledger in `conform`), assemble (spec → IMPORTABLE native-schema .drt via template-spliced real structures; pass targetAppVersion e.g. \'19.1\' for pre-21 hosts), parse, list_sequences (enumerate the timelines inside a .drp/.drt → [{id,name,eventCount,index,kind,nestedIn}] to drive a "which sequence?" picker — names and kind (timeline|compound) come from the pool folder, since a SeqContainer carries no timeline name and its first <Name> is a CLIP\'s (measured, E127); a compound container is nestedIn every timeline that places it, and a media-less clip named after a compound is tagged `compound` in parse), author, validate, inject_into_drp, extract_from_drp (pull one SeqContainer out as a .drt — by timelineName, an explicit timelineIndex, or by default the first container the pool kinds as a TIMELINE (index 0 is name-sorted by DbId and was an inner compound on Resolve\'s own export, E128); a timeline keeps its compound containers recursively; feed the .drt to the Python davinci-resolve MCP timeline.import_timeline_checked, or use timeline.import_from_drp to do both), downgrade (stamp <ProjectVersion> down so an OLDER Resolve will import a .drt/.drp from a newer one — pass targetAppVersion like "19.1.3" or targetProjectVersion).',
   async handler({ action, args }) {
@@ -237,7 +245,7 @@ export const drtTool = {
     if (action === 'author') {
       const p = authorSchema.parse(args);
       const buf = await drt().buildDRT(p.spec);
-      await fs.writeFile(p.outputPath, buf);
+      p.outputPath = await writeToolOutput(p.outputPath, buf, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: buf.length };
     }
     if (action === 'validate') {
@@ -274,7 +282,7 @@ export const drtTool = {
       });
       await Promise.all(jobs);
       const outBuf = await drpZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return { outputPath: p.outputPath, bytes: outBuf.length, seqContainersInjected: injected, projectFolder };
     }
     if (action === 'assemble_from_interchange') {
@@ -348,7 +356,7 @@ export const drtTool = {
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV };
       }
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath,
         bytes: outBuf.length,
@@ -585,7 +593,7 @@ export const drtTool = {
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV, elementPatches, stampPatches };
       }
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath, bytes: outBuf.length, timelines: names, stamped,
         note: 'Import as a PROJECT (project_manager.safe_project_import); timeline.import_timeline_checked takes one timeline per file — use drt.extract_from_drp to pull singles.',
@@ -617,7 +625,7 @@ export const drtTool = {
         outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
         stamped = { targetProjectVersion: targetPV, elementPatches, stampPatches };
       }
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath,
         bytes: outBuf.length,
@@ -772,7 +780,7 @@ export const drtTool = {
         ),
       );
       const outBuf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-      await fs.writeFile(p.outputPath, outBuf);
+      p.outputPath = await writeToolOutput(p.outputPath, outBuf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath,
         bytes: outBuf.length,
@@ -818,7 +826,7 @@ export const drtTool = {
       await Promise.all(jobs);
       // STORE-friendly DEFLATE; JSZip emits no explicit dir entries for.file() adds.
       const buf = await out.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-      await fs.writeFile(p.outputPath, buf);
+      p.outputPath = await writeToolOutput(p.outputPath, buf, { field: 'outputPath', args });
       return {
         outputPath: p.outputPath,
         bytes: buf.length,

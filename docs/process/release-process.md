@@ -20,6 +20,22 @@ public API impact.
 
 ## Files To Update
 
+The version itself is written by a script:
+
+```bash
+venv/bin/python scripts/bump_version.py X.Y.Z   # every surface below, and the lockfile
+venv/bin/python scripts/bump_version.py --check # do they all agree with package.json?
+```
+
+It writes `package.json`, the three `VERSION` constants, the README badges, the
+two translation lines and the plugin pins, regenerates `package-lock.json`, and
+then says whether `CHANGELOG.md` has an entry for the new version. It finds each
+surface by its own pattern and stops before writing anything if one is missing,
+so a renamed constant fails loudly instead of being skipped. It does not write
+the changelog entry, README prose, the translations' prose, or generated docs:
+those are still yours, and are listed below with the mechanical surfaces so the
+list stays the whole picture.
+
 Every release bump must update all version surfaces:
 
 - `src/server.py`
@@ -34,6 +50,14 @@ Every release bump must update all version surfaces:
   `npm install` and `npm publish` stay green and hide it. The
   `tests.test_import` guard `test_package_lock_in_sync` fails the suite on
   either drift.
+- `resolve-advanced/package.json` and `resolve-advanced/package-lock.json` when
+  a Node dependency changed. The advanced server's runtime dependencies are
+  declared in the root `package.json` **and** in `resolve-advanced/package.json`;
+  change both to the same ranges, then regenerate both lockfiles (`npm install
+  --package-lock-only` in the root and in `resolve-advanced/`). The advanced
+  lockfile is published, and a managed install provisions from it, so it is
+  what pins the versions users get. `tests.test_node_dependency_manifests`
+  fails the suite when the manifests disagree or that lockfile is stale.
 - README version badge
 - README current stats or latest-release summary when they changed
 - `README.zh-CN.md` — the Simplified Chinese translation. Update its version
@@ -47,6 +71,10 @@ Every release bump must update all version surfaces:
   `本翻譯對應 vX.Y.Z 版 README` line, carry over substantive English changes, or
   delete the file and its entry in the language switchers if it cannot be kept current.
 - `CHANGELOG.md` latest release entry
+- `plugins/davinci-resolve-mcp/.mcp.json` — both `npx` entries pin
+  `davinci-resolve-mcp@X.Y.Z`. The plugin directory refuses an unpinned package
+  (the code could change after review). `test_release_surface_drift` fails the
+  suite if the pin lags `package.json`.
 - `docs/reference/api-limitations.md` when any `submit`-tagged entry in
   `src/utils/api_truth.py` was added or changed (a newly documented Resolve API
   gap/bug, a closed won't-fix issue, etc.). Regenerate it — do not hand-edit:
@@ -73,18 +101,31 @@ latest when appropriate.
 Always run static checks before release:
 
 ```bash
+venv/bin/python scripts/bump_version.py --check        # every version surface agrees with package.json
 venv/bin/python tests/test_import.py
 npm install --package-lock-only --no-audit --no-fund   # re-stage package-lock.json if it moved
 venv/bin/python scripts/audit_api_parity.py
 venv/bin/python scripts/gen_api_limitations.py --check
+venv/bin/python scripts/gen_tool_action_index.py --check   # regenerate (no flag) after adding/removing/renaming an action
 venv/bin/python scripts/audit_readwrite_symmetry.py --check
 node scripts/agent-rules/generate.mjs --check
 venv/bin/python -m unittest tests.test_static_undefined_names tests.test_duplicate_definitions tests.test_action_list_drift tests.test_panel_docs_drift tests.test_doc_tool_counts tests.test_agent_rules_drift tests.test_release_surface_drift
 node bin/davinci-resolve-mcp.mjs --help
 node bin/davinci-resolve-mcp.mjs --version
 npm pack --dry-run
+venv/bin/python scripts/packed_install_smoke.py
 git diff --check
 ```
+
+`packed_install_smoke.py` is the only check that starts from the tarball instead
+of the checkout. It packs, unpacks, runs the packed launcher's `sync` into a
+temporary root, and checks from that root alone that the knowledge corpus is
+whole, `requirements.txt` arrived, and the advanced server completes an MCP
+handshake. Every other install check reads a checkout, where a file left out of
+`files` in `package.json` still exists: v5.7.18 and earlier shipped without the
+workflow skills and `requirements.txt` while all of them passed. It needs the
+network for the Node dependency install; `--no-deps` skips that and the
+handshake. It also runs in CI and in the publish workflow.
 
 `test_import` carries `test_package_lock_in_sync`, which is the actual gate on the
 lockfile: it asserts both version fields and the root dependency blocks match
@@ -114,6 +155,11 @@ api_truth ledger, and **tool counts across the docs vs reality** —
 `test_doc_tool_counts`) also run in the `Publish npm package` workflow on every
 `v*` tag, so a stale doc or drifted action list fails the publish — fix the drift
 rather than bypassing the gate.
+
+`test_doc_tool_counts` also requires every quoted figure of a kind to agree
+(`StaleCountsTest`): finding the right count somewhere in a file is not enough
+when a stale one sits beside it, which is how the coverage page came to say 36
+compound and 365 granular in one table and 37 and 390 in the next.
 
 `test_doc_tool_counts` statically counts the compound (`src/server.py`), granular
 (`src/granular/`), and Node advanced (`resolve-advanced/server/index.mjs`) tools and
@@ -204,6 +250,27 @@ env RESOLVE_SCRIPT_API="/Library/Application Support/Blackmagic Design/DaVinci R
   venv/bin/python tests/live_fusion_mask_title_validation.py
 ```
 
+**Record live runs with the ledger.** `scripts/live_ledger.py run` executes the
+live scripts that are safe to batch and appends one line per script, as each
+finishes, to `docs/reference/evidence/live-runs.jsonl`: commit, server version,
+Resolve product and build, OS, script, outcome. `report` shows the latest result
+per script on each Resolve build, which is how to answer "was this ever run on
+that build". A script that prints `SKIP` is recorded as skipped, not passed.
+
+What it will run is decided by `tests/live_manifest.json`: by default only
+scripts that read Resolve or work inside their own disposable project, and only
+ones somebody has read and classified. Name any other with `--only` after
+reading it. A script that works in its own project still switches Resolve away
+from the one that is open, and Resolve discards an unsaved project when that
+happens: **save first, and do not run this with work open that matters.** A
+script that times out is killed and the batch stops there; check Resolve for a
+leftover disposable project before running again.
+
+Each script runs with the server's analysis folder and its audit, operation and
+trace logs pointed at that run's directory under `logs/live-runs/`, which is not
+tracked. Script output goes there too and stays out of the ledger, because it
+carries paths and project names.
+
 One-off live harnesses are acceptable during review, but reusable coverage
 should live under `tests/`. Do not commit generated media or disposable project
 artifacts.
@@ -216,7 +283,9 @@ should say that no behavior changed.
 1. Start from a clean tracked worktree. Leave unrelated untracked user files
    alone.
 2. Merge or land the feature/fix commit.
-3. Update all version surfaces, README current stats, and `CHANGELOG.md`.
+3. Run `venv/bin/python scripts/bump_version.py X.Y.Z` for the version
+   surfaces, then update README current stats and write the `CHANGELOG.md`
+   entry by hand.
 4. Run required static checks, focused unit tests, and live Resolve validation
    when behavior changed.
 5. Commit the release bump with a conventional commit, for example:
@@ -255,6 +324,25 @@ should say that no behavior changed.
 9. Verify the result:
 
    The `Publish npm package` workflow publishes the npm package from `v*` tags.
+   It first runs the whole `CI` workflow against the tagged ref (the Python
+   suite on Linux, Windows and macOS, the Node suite on all three, the drift
+   guards and the install checks) and publishes only if every required job
+   passed. So a publish takes about as long as a CI run plus a minute or two,
+   and a tag on a commit that fails a required job does not reach npm: fix
+   `main`, bump, and tag again. A cell marked `continue-on-error` in `ci.yml`
+   is new and not yet required: it reports a failure as an annotation without
+   blocking, and still shows a green tick, so read its log before making it
+   required. Re-dispatching the workflow (`gh workflow run "Publish npm
+   package" -f ref=vX.Y.Z`) runs CI again before publishing; there is no
+   switch to skip it. If only the `ci` job failed, for a reason that is not the
+   code (a package mirror, a runner), "re-run failed jobs" is enough: the
+   publish job never started. The workflow resolves the ref to one commit
+   first and tests and publishes that commit, so a push to a branch named in a
+   dispatch cannot slip in between. To re-publish an *older* tag, dispatch the
+   workflow as of that tag (`gh workflow run "Publish npm package" --ref
+   vX.Y.Z`): the checks are loaded from the dispatching ref, and `main`'s are
+   not guaranteed to pass against an older tree. `tests.test_publish_gate` fails the suite if either half
+   of that link is removed.
    The npm package should use trusted publishing/OIDC and provenance, not a
    long-lived npm token.
 

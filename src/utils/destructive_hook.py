@@ -326,9 +326,16 @@ NON_TIMELINE_WRITE_TOOLS: frozenset = frozenset({
 #: version-on-mutate archiving. `timeline.duplicate` copies the current timeline
 #: into a new one; archiving the untouched source before it wrote an
 #: `_archived_vNN` sibling that read as evidence of an edit that never happened
-#: (issue #366).
+#: (issue #366). The edit-engine variant builders are the same case: each
+#: assembles a NEW timeline from a plan and leaves the current one as it was, so
+#: archiving the current timeline first added a version that recorded no edit.
+#: They stay confirm-gated and audited. `execute_swap` edits a timeline in place
+#: and keeps archiving.
 NON_MUTATING_TIMELINE_ACTIONS: FrozenSet[Tuple[str, str]] = frozenset({
     ("timeline", "duplicate"),
+    ("edit_engine", "execute_selects"),
+    ("edit_engine", "execute_tighten"),
+    ("edit_engine", "execute_silence_ripple"),
 })
 
 
@@ -578,6 +585,15 @@ the wrapper skips the pre-mutation archive — there's nothing yet to archive.
 """
 
 _PENDING_CONFIRM_CHECK: Optional[_PendingConfirmCheck] = None
+
+
+def _timeline_id(timeline: Any) -> Optional[str]:
+    """A timeline's unique id, or None when the handle cannot say."""
+    try:
+        value = timeline.GetUniqueId()
+    except Exception:
+        return None
+    return str(value) if value else None
 
 
 def register_project_root_provider(fn: _ProjectRootProvider) -> None:
@@ -1196,15 +1212,18 @@ def granular_destructive_op(
                 # so going silent precisely when something broke is the worst place
                 # to have a gap. Record it, then let the exception continue
                 # untouched — the hook is a witness, not a handler.
-                _audit_security_event(
-                    operation_id=operation_id,
-                    tool_name="granular",
-                    action=action,
-                    risk_level=level,
-                    status="failed",
-                    params=params,
-                    reason=type(exc).__name__,
-                )
+                try:
+                    _audit_security_event(
+                        operation_id=operation_id,
+                        tool_name="granular",
+                        action=action,
+                        risk_level=level,
+                        status="failed",
+                        params=params,
+                        reason=type(exc).__name__,
+                    )
+                except Exception as audit_exc:  # never mask the handler's error
+                    logger.warning("failure audit row not written: %s", audit_exc)
                 raise
 
             # A first call that mints a confirm token has not mutated anything, and
@@ -1287,6 +1306,32 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             assessment = assess_action_risk(tool_name, action, params)
             risk_level = assessment.level.value
             risk_recognised = assessment.recognised
+
+            def _call_audited(context: Optional[str] = None, **audit: Any) -> Any:
+                # A handler that raises used to leave no audit row: the log went
+                # silent exactly when something broke. Record the failure, then
+                # let the exception continue untouched (the granular hook does
+                # the same). `context` keeps what the success row would have
+                # said (archive_failed, confirm-token issuance) on the failure row.
+                try:
+                    return fn(action, params, *args, **kwargs)
+                except BaseException as exc:
+                    reason = type(exc).__name__ + (f"; {context}" if context else "")
+                    try:
+                        _audit_security_event(
+                            operation_id=operation_id,
+                            tool_name=tool_name,
+                            action=action,
+                            risk_level=risk_level,
+                            status="failed",
+                            params=params,
+                            reason=reason,
+                            recognised=risk_recognised,
+                            **audit,
+                        )
+                    except Exception as audit_exc:  # never mask the handler's error
+                        logger.warning("failure audit row not written: %s", audit_exc)
+                    raise
             if not _safe_mode_allows(risk_level, params, risk_recognised):
                 _audit_security_event(
                     operation_id=operation_id,
@@ -1310,7 +1355,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     or (tool_name, action) in NON_MUTATING_TIMELINE_ACTIONS):
                 skipped_reason = ("not_a_timeline_mutation" if tool_name in NON_TIMELINE_WRITE_TOOLS
                                   else "source_timeline_unchanged")
-                result = fn(action, params, *args, **kwargs)
+                result = _call_audited()
                 _audit_security_event(
                     operation_id=operation_id,
                     tool_name=tool_name,
@@ -1345,7 +1390,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     logger.debug("pending-confirm check raised: %s", exc)
                     will_gate = False
                 if will_gate:
-                    result = fn(action, params, *args, **kwargs)
+                    result = _call_audited("during_confirm_token_issue")
                     _audit_security_event(
                         operation_id=operation_id,
                         tool_name=tool_name,
@@ -1399,7 +1444,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                 )
                 # No Resolve / no project — let the underlying handler run; it
                 # will either succeed (e.g. in dry-run) or surface its own error.
-                result = fn(action, params, *args, **kwargs)
+                result = _call_audited()
                 _audit_security_event(
                     operation_id=operation_id,
                     tool_name=tool_name,
@@ -1426,7 +1471,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
             # a separate provenance table. Branch here so the rest of the
             # wrapper only handles the timeline path.
             if tool_name == "media_pool":
-                result = fn(action, params, *args, **kwargs)
+                result = _call_audited(project_root=project_root, analysis_run_id=run_id)
                 _audit_security_event(
                     operation_id=operation_id,
                     tool_name=tool_name,
@@ -1464,10 +1509,12 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
 
             before_value: Optional[float] = None
             timeline_before_name: Optional[str] = None
+            timeline_before_id: Optional[str] = None
             try:
                 current_tl = project_h.GetCurrentTimeline()
                 if current_tl is not None:
                     timeline_before_name = current_tl.GetName()
+                    timeline_before_id = _timeline_id(current_tl)
                     if metric:
                         before_value = brain_edits.capture_metric(metric, current_tl)
             except Exception as exc:
@@ -1496,10 +1543,68 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     exc,
                 )
 
-            # Strict mode: archive must have either landed OR been a legitimate
-            # no-op (already_archived_for_run | no_current_timeline). If the
-            # hook raised, OR returned archived=False with an unexpected reason,
-            # refuse the underlying call.
+            archive_failed = archive_exc is not None or archive_result.get(
+                "skipped_reason") in {"archive_failed", "current_is_archive_copy"}
+            archive_error = (
+                f"{type(archive_exc).__name__}: {archive_exc}" if archive_exc is not None
+                else archive_result.get("error")
+            )
+
+            # Whatever the mode: if the archive attempt left a different
+            # timeline current (DuplicateTimeline switches to the copy and the
+            # switch back failed or raised), or the current timeline is itself
+            # an archive copy, a current-timeline handler would edit the
+            # archive while the caller believes it is editing the working
+            # timeline. Refuse, and say where Resolve is.
+            left_on_copy = archive_result.get("skipped_reason") == "current_is_archive_copy"
+            if archive_failed and not left_on_copy and timeline_before_id is not None:
+                try:
+                    now_tl = project_h.GetCurrentTimeline()
+                    now_id = _timeline_id(now_tl) if now_tl is not None else None
+                except Exception:
+                    now_id = None
+                left_on_copy = now_id is not None and now_id != timeline_before_id
+            if left_on_copy:
+                _audit_security_event(
+                    operation_id=operation_id,
+                    tool_name=tool_name,
+                    action=action,
+                    risk_level=risk_level,
+                    status="blocked",
+                    params=params,
+                    reason="archive_left_on_copy",
+                    project_root=project_root,
+                    analysis_run_id=run_id,
+                    recognised=risk_recognised,
+                )
+                copy_name = archive_result.get("archived_timeline_name")
+                return _annotate_security({
+                    "success": False,
+                    "error": (
+                        f"refused '{tool_name}.{action}': Resolve is on an archive copy"
+                        + (f" ('{copy_name}')" if copy_name else "")
+                        + ", not the working timeline"
+                        + (f" '{timeline_before_name}'" if timeline_before_name else "")
+                        + ", so the edit would land on the archive. Switch to the working "
+                        f"timeline and retry. ({archive_error})"
+                    ),
+                    "_versioning": {
+                        "analysis_run_id": run_id,
+                        "archived": False,
+                        "archive_error": archive_error,
+                        "archived_timeline_name": copy_name,
+                        "left_on_archive_copy": True,
+                        **({"strict_block": True} if strict else {}),
+                    },
+                },
+                operation_id=operation_id,
+                risk_level=risk_level,
+                blocked=True,
+                recognised=risk_recognised,
+            )
+
+            # Strict mode: the archive must have landed or been a legitimate
+            # no-op (already archived for this run). Anything else refuses.
             if strict:
                 skipped_ok = (
                     archive_result.get("archived") is False
@@ -1529,10 +1634,12 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                             "pre-mutation archive could not be created. "
                             f"reason={archive_result.get('skipped_reason') or 'archive_failed'} "
                             f"exception={type(archive_exc).__name__ if archive_exc else 'none'}"
+                            + (f" ({archive_error})" if archive_error else "")
                         ),
                         "_versioning": {
                             "analysis_run_id": run_id,
                             "archived": False,
+                            "archive_error": archive_error,
                             "strict_block": True,
                         },
                     },
@@ -1542,8 +1649,12 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     recognised=risk_recognised,
                 )
 
-            # Run the underlying handler regardless of hook outcome.
-            result = fn(action, params, *args, **kwargs)
+            # Run the underlying handler. In non-strict mode a failed archive
+            # does not stop it; the result and the audit row say so.
+            result = _call_audited(
+                "archive_failed" if archive_failed else None,
+                project_root=project_root, analysis_run_id=run_id,
+            )
             _audit_security_event(
                 operation_id=operation_id,
                 tool_name=tool_name,
@@ -1551,6 +1662,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                 risk_level=risk_level,
                 status="allowed",
                 params=params,
+                reason="archive_failed" if archive_failed else None,
                 project_root=project_root,
                 analysis_run_id=run_id,
                 recognised=risk_recognised,
@@ -1596,6 +1708,7 @@ def destructive_op(tool_name: str) -> Callable[[Callable[..., Any]], Callable[..
                     "analysis_run_id": run_id,
                     "archived": archive_result.get("archived"),
                     "archived_version": archive_result.get("version"),
+                    **({"archive_error": archive_error} if archive_failed else {}),
                     "metric": metric,
                     "before_value": before_value,
                     "after_value": after_value,

@@ -28,6 +28,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveOutputPath, writeOutputFileSync } from '../output-root.mjs';
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { resolveDbPath } from '../db-patch.mjs';
@@ -289,6 +290,12 @@ const clipRef = (c) => ({
 
 export const colorTraceTool = {
   name: 'color_trace',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'plan',
+  ],
   description:
     'Better ColorTrace — match clips between a SOURCE and TARGET timeline (cross-project, from Project.db OR an exported .drp — the .drp route covers Postgres/network/cloud libraries — read-only, no Resolve) on media identity (pool id / file path / reel / file name + source-range overlap), names last → a trace plan with a lossless .drx per graded match and a plan.json for timeline_item_color.apply_trace_plan on the live server. Action: plan.',
   async handler({ action, args }) {
@@ -300,7 +307,11 @@ export const colorTraceTool = {
       const tgtClips = tgt.clips;
       if (!srcClips.length) throw new Error(`source timeline "${p.sourceTimeline}" has no video clips`);
       if (!tgtClips.length) throw new Error(`target timeline "${p.targetTimeline}" has no video clips`);
-      if (p.emitDir) fs.mkdirSync(p.emitDir, { recursive: true });
+      if (p.emitDir) {
+        // Batch emitter: the directory is confined; the file names inside it are ours (GHSA-8vh3-54gx-85jp).
+        p.emitDir = resolveOutputPath(p.emitDir, { field: 'emitDir', kind: 'dir' });
+        fs.mkdirSync(p.emitDir, { recursive: true });
+      }
       const minConfidence = p.minConfidence ?? 0;
 
       const byMethod = { unmatched: 0 };
@@ -322,7 +333,7 @@ export const colorTraceTool = {
           if (p.emitDir) {
             // emit a .drx (lossless source-grade pass-through) for ApplyGradeFromDRX onto the target clip.
             const drxPath = path.join(p.emitDir, `trace-${String(i).padStart(4, '0')}.drx`);
-            fs.writeFileSync(drxPath, drxEnvelope(m.src.name, m.src.gradeBody));
+            writeOutputFileSync(drxPath, drxEnvelope(m.src.name, m.src.gradeBody), { overwrite: true });
             gradeApply.drxPath = drxPath;
             gradeApply.applyVia = {
               api: 'timeline_item_color.apply_trace_plan',
@@ -355,7 +366,7 @@ export const colorTraceTool = {
       };
       if (p.emitDir) {
         result.planPath = path.join(p.emitDir, 'plan.json');
-        fs.writeFileSync(result.planPath, JSON.stringify({ kind: 'color_trace.plan', createdAt: new Date().toISOString(), ...result }, null, 2));
+        writeOutputFileSync(result.planPath, JSON.stringify({ kind: 'color_trace.plan', createdAt: new Date().toISOString(), ...result }, null, 2), { overwrite: true });
       }
       return result;
     }

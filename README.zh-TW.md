@@ -2,17 +2,17 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | 繁體中文
 
-[![Version](https://img.shields.io/badge/version-5.7.14-blue.svg)](https://github.com/samuelgursky/davinci-resolve-mcp/releases)
+[![Version](https://img.shields.io/badge/version-5.14.14-blue.svg)](https://github.com/samuelgursky/davinci-resolve-mcp/releases)
 [![npm](https://img.shields.io/npm/v/davinci-resolve-mcp.svg?label=npm&color=CB3837)](https://www.npmjs.com/package/davinci-resolve-mcp)
 [![API Coverage](https://img.shields.io/badge/API%20Coverage-100%25-brightgreen.svg)](docs/reference/api-coverage.md)
 [![Tools](https://img.shields.io/badge/MCP%20Tools-37%20(390%20full)-blue.svg)](#伺服器模式)
 [![Advanced](https://img.shields.io/badge/Advanced%20(offline)-18%20tools-blueviolet.svg)](#伺服器模式)
-[![Tested](https://img.shields.io/badge/Live%20Tested-93.6%25-green.svg)](docs/reference/api-coverage.md#test-results)
+[![Tested](https://img.shields.io/badge/Live%20Tested-96.7%25-green.svg)](docs/reference/api-coverage.md#test-results)
 [![DaVinci Resolve](https://img.shields.io/badge/DaVinci%20Resolve-18.5+-darkred.svg)](https://www.blackmagicdesign.com/products/davinciresolve)
 [![Python](https://img.shields.io/badge/python-3.10+-green.svg)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-> 本翻譯對應 v5.7.14 版 README。如與英文原版有出入，以[英文原版](README.md)為準。
+> 本翻譯對應 v5.14.14 版 README。如與英文原版有出入，以[英文原版](README.md)為準。
 
 一個 Model Context Protocol（MCP）伺服器，讓 AI 助理透過官方腳本 API 控制 DaVinci Resolve Studio。它提供完整的 API 覆蓋，並附上有防護機制的工作流程輔助工具，涵蓋剪輯、媒體池整理、算圖輸出設定、審閱標記、調色、Fusion、Fairlight、專案生命週期作業、擴充功能開發，以及不更動原始素材的媒體分析。
 
@@ -180,6 +180,8 @@ DRX 調色寫入已**針對 Resolve Studio 實機校準**：調色參數預設�
 
 與 Python 伺服器不同，這一個有 Node 相依套件。`npx davinci-resolve-mcp setup` 會把它們安裝到受管理的安裝目錄
 （在 `resolve-advanced/` 底下執行 `npm install --omit=dev --omit=optional`），裝好之後才註冊執行檔。
+發行套件內含該目錄的 lockfile，所以安裝的就是這個版本測試時所用的相依套件版本；之後的版本若更動相依套件，會重新安裝。
+有兩種方式不受這個 lockfile 約束，相依套件版本會依安裝當天的範圍解析：直接 `npm install davinci-resolve-mcp`，以及下面提到的 `npx` 備援方式。
 如果無法安裝——離線，或沒有 npm——setup 會改為 Advanced 伺服器註冊一個 `npx` 指令，所以它寫入的項目一定能啟動。
 若要修復既有安裝而不重跑 setup：`npx davinci-resolve-mcp sync`。
 

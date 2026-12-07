@@ -2,16 +2,16 @@
 """
 DaVinci Resolve MCP Server (Compound Tools)
 
-37 compound tools covering 100% of the DaVinci Resolve Scripting API (336 methods)
+37 compound tools covering 100% of the DaVinci Resolve Scripting API (361 methods)
 plus Fusion Fuse, DCTL, and Resolve-page Script authoring tools.
 Each tool groups related operations via an 'action' parameter.
 
 Usage:
     python src/server.py              # Start the MCP server
-    python src/server.py --full       # Start the 377-tool granular server instead
+    python src/server.py --full       # Start the 390-tool granular server instead
 """
 
-VERSION = "5.7.14"
+VERSION = "5.14.14"
 
 import base64
 import os
@@ -415,7 +415,23 @@ mcp.tool = _tool_with_default_annotations
 @mcp.prompt()
 def davinci_resolve_workflow() -> str:
     """Recommended agent workflow for this DaVinci Resolve MCP server."""
-    return """Use this DaVinci Resolve MCP server as a guarded post-production control surface.
+    return _WORKFLOW_PROMPT_TEMPLATE.format(**_workflow_prompt_facts())
+
+
+def _workflow_prompt_facts() -> Dict[str, str]:
+    """Lists in the workflow prompt, read from the code that enforces them."""
+    def tick(names):
+        return ", ".join(f"`{n}`" for n in names)
+    strict = sorted(f"{t}.{a}" for t, a in _destructive_hook.STRICT_DEFAULT_ACTIONS)
+    strict.append("timeline.delete_clips(ripple=True)")
+    return {
+        "non_mutating": tick(sorted(f"{t}.{a}" for t, a in _destructive_hook.NON_MUTATING_TIMELINE_ACTIONS)),
+        "metrics": tick(sorted(_brain_edits.METRIC_CAPTURERS)),
+        "strict": tick(strict),
+    }
+
+
+_WORKFLOW_PROMPT_TEMPLATE = """Use this DaVinci Resolve MCP server as a guarded post-production control surface.
 
 Core pattern:
 - Prefer the 37 compound tools and their action names over raw scripting.
@@ -442,10 +458,10 @@ High-value workflows:
 - Extension authoring: use script_plugin.extension_boundary_report and safe_install_extension/safe_remove_extension. Respect refresh/restart requirements.
 
 Editorial improvements + versioning (C6 — always on for destructive timeline ops):
-- Every destructive timeline op (compound, captions, ripple delete, gap close, retime, marker batch, take swap, color grade, etc.) auto-archives the working timeline to the `Archive` bin BEFORE the mutation runs. You don't need to call archive yourself.
+- A destructive timeline op (compound, captions, ripple delete, gap close, retime, marker batch, take swap, color grade, etc.) archives the CURRENT timeline to the `Archive` bin BEFORE the mutation runs. You don't need to call archive yourself. Actions that build a new timeline and leave the current one unchanged ({non_mutating}) and plan-only dry runs skip the archive. The response's `_versioning` block says what happened: `archived`, and when it is false, `skipped_reason` and `archive_error`. If the archive fails, non-strict actions still run and say so; nothing runs while the current timeline is an `_archived_vNN` copy.
 - For multi-step editorial operations, call `timeline_versioning(action="begin_run", label="<short description>", initiator="brain.chat")` first. Every subsequent destructive call within that run will reuse the same `analysis_run_id` and produce ONE archived predecessor, not N. Pair with `timeline_versioning(action="end_run")` to write a cumulative per-metric summary.
-- When you're making a deliberate edit you can measure, pass `metric`, `direction`, and `rationale` in the action params. The hook captures the live `before_value` and `after_value` from the timeline and writes a `brain_edits` row with the delta — that's the measurement substrate for tuning. Supported metrics: `duration_seconds`, `avg_performance_score`, `clip_count`, `gap_count`, `total_gap_seconds`, `redundancy_score`. `direction` is `increase` | `decrease` | `target_value`.
-- For catastrophic ops (`timeline.delete_timelines`, `timeline.delete_track`, `timeline.delete_clips(ripple=True)`), strict mode is on by default — the call REFUSES to run if the pre-mutation archive can't be created. Pass `strict=true` on any destructive op to opt in to the same protection.
+- When you're making a deliberate edit you can measure, pass `metric`, `direction`, and `rationale` in the action params. The hook captures the live `before_value` and `after_value` from the timeline and writes a `brain_edits` row with the delta — that's the measurement substrate for tuning. Metrics captured live: {metrics}. Any other metric name is recorded without before/after values. `direction` is `increase` | `decrease` | `target_value`.
+- Strict actions REFUSE to run if the pre-mutation archive can't be created: {strict}. Pass `strict=true` on any destructive op to opt in to the same protection. `media_pool.delete_timelines` is confirm-token gated but not strict.
 - Read-only inspection (list, get_current, get_property, etc.) bypasses versioning entirely — no setup needed.
 - Inspect history via `timeline_versioning(action="get_history", timeline_name=…)`, `list_versions`, `diff_versions(from_version, to_version)`, or `list_runs`. Roll back via `timeline_versioning(action="rollback", timeline_name=…, version=…)`.
 
@@ -632,7 +648,7 @@ def prep_color_handoff(output_dir: str = "") -> str:
     return f"""Prepare a color/online handoff packet.
 
 1. Call media_analysis(action="summarize") and capture provenance.source_reports.
-2. Call render(action="list_render_presets") and timeline(action="probe_timeline_structure").
+2. Call render(action="list_presets") and timeline(action="probe_timeline_structure").
 3. Call timeline_versioning(action="list_versions") for the current timeline.
 4. Write a handoff manifest to: {target_dir}/handoff_<timestamp>.json containing:
    - provenance source_reports list (clip signatures + paths)
@@ -882,6 +898,8 @@ sys.path.insert(0, RESOLVE_MODULES_PATH)
 resolve = None
 dvr_script = None
 _resolve_lock = threading.RLock()
+from src.utils import resolve_acquire as _resolve_acquire  # noqa: E402
+from src.utils.action_registry import Action, ActionTable  # noqa: E402
 # Serializes synchronous tool bodies once they run off the event loop (see
 # _install_threaded_tool_dispatch): the Resolve scripting bridge executes one
 # call at a time, so two sync tool bodies must never enter it concurrently. No
@@ -956,13 +974,20 @@ def _try_connect():
         # not the App Store build — a free-edition-only machine has no
         # Developer/Scripting/Modules tree at all, so the import fails. Bailing
         # here made the bridge unreachable on precisely the configuration it
-        # exists for: `connect_resolve` accepts None in bridge mode, and this
-        # returned before ever calling it. Verified by blocking the import with a
-        # healthy bridge listening — get_resolve() answered None.
-        if dvr_script is None and not _bridge_requested():
-            return None
+        # exists for. It was first fixed only for an explicitly requested bridge
+        # (DAVINCI_RESOLVE_BRIDGE=1), which left the documented default broken:
+        # with no module and no variable set this still returned before
+        # `connect_resolve`, whose last step is the automatic bridge fallback.
+        # `connect_resolve` accepts None and answers None when there is nothing
+        # to reach, so there is no case in which skipping it helps.
         try:
-            candidate = connect_resolve(dvr_script)
+            # Spelled as a branch so the optional-dependency guard can see the
+            # module is only handed over when it loaded; None is a valid
+            # argument and means "no direct transport, try the bridge".
+            if dvr_script is not None:
+                candidate = connect_resolve(dvr_script)
+            else:
+                candidate = connect_resolve(None)
             if candidate and _is_resolve_handle_live(candidate):
                 resolve = candidate
                 logger.info(f"Connected: {resolve.GetProductName()} {resolve.GetVersionString()}")
@@ -1032,7 +1057,11 @@ def _launch_resolve(headless: Optional[bool] = None):
     if command is None:
         logger.error("DaVinci Resolve not found on this platform's known install paths")
         return False
-    subprocess.Popen(command, stdin=subprocess.DEVNULL)
+    # stdout as well as stdin: this process's stdout is the JSON-RPC channel,
+    # and a child that inherits it can write into the protocol stream. On macOS
+    # the UI launch goes through `open`, but a headless launch (and every launch
+    # on Windows and Linux) runs the Resolve binary directly, and it logs.
+    subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     logger.info(
         "Launched DaVinci Resolve (%s), waiting for it to respond...",
         "headless" if headless else "with UI",
@@ -1057,44 +1086,20 @@ def resolve_is_running() -> Optional[bool]:
 
 
 def get_resolve():
-    """Lazy connection to Resolve — connects on first tool call, auto-launches if needed."""
-    global resolve
+    """Lazy connection to Resolve — connects on first tool call, auto-launches if needed.
+
+    The decision (cached handle, then connect, then launch only when nothing is
+    running) is `resolve_acquire.decide`, shared with the granular server so
+    the two cannot drift apart again. It reads `resolve`, `_try_connect`,
+    `resolve_is_running` and `_resolve_runtime` from this
+    module at call time, so they stay the names to patch.
+    """
     with _resolve_lock:
-        if resolve is not None and _is_resolve_handle_live(resolve):
+        handle, should_launch = _resolve_acquire.decide(sys.modules[__name__])
+        if should_launch:
+            _launch_resolve()
             return resolve
-        resolve = None
-        # Try to connect to an already-running Resolve.
-        if _try_connect():
-            return resolve
-        # Failing to connect is NOT the same as nothing running, and conflating
-        # them opened an application nobody asked for. The free edition refuses
-        # external scripting by design, so on a machine where only it is running
-        # `_try_connect` always fails — and this then launched *Studio*, a second,
-        # different application, on every tool call. Reported three times before
-        # it was traced.
-        already_running = resolve_is_running()
-        if already_running:
-            if _resolve_runtime.scripting_preference()["local"]:
-                logger.error(
-                    "DaVinci Resolve is already running but is not answering the scripting API, "
-                    "so it will NOT be launched again. External scripting is already set to "
-                    "Local, so quit and relaunch Resolve; the preference needs no change."
-                )
-                return None
-            logger.error(
-                "DaVinci Resolve is already running but is not answering the scripting API, "
-                "so it will NOT be launched again. Either enable Preferences > General > "
-                "'External scripting using' = Local (Studio only), or, on the free edition, "
-                "use the in-app bridge: install it and run Workspace > Scripts > resolve_bridge "
-                "— once running it is used automatically, no environment variable needed."
-            )
-            return None
-        if already_running is None:
-            logger.warning("Could not determine whether Resolve is running; not launching it.")
-            return None
-        logger.info("Resolve not running, attempting to launch automatically...")
-        _launch_resolve()
-        return resolve
+        return handle
 
 
 def _not_connected_error():
@@ -1491,6 +1496,19 @@ def _resolve_safe_dir(path):
     if _is_sandbox:
         return os.path.join(os.path.expanduser("~"), "Documents", "resolve-stills")
     return path
+
+def _output_path_refused(exc: Exception) -> Dict[str, Any]:
+    """The error a tool returns when a caller-named output path is refused."""
+    from src.utils import output_paths as _output_paths
+
+    return _err(str(exc), code="OUTPUT_PATH_REFUSED", category="invalid_input", retryable=False,
+                remediation=(
+                    "Name a path inside an output root (the system temp directory or the "
+                    f"analysis root by default; set {_output_paths.OUTPUT_ROOT_ENV} to allow "
+                    "others), or omit it to use the default location. Pass overwrite=true "
+                    "to replace an existing file."
+                ))
+
 
 #: Prefix of the private per-call directory `gallery_stills(grab_and_export)`
 #: exports into. Named so that the only thing this server ever deletes is a
@@ -10767,16 +10785,28 @@ def _extract_clip_frames(clip, p: Dict[str, Any]) -> Dict[str, Any]:
         return _err("extract_frames requires 'timestamps' (a non-empty list of seconds)")
     if not shutil.which("ffmpeg"):
         return _err("ffmpeg not found on PATH")
-    out_dir = p.get("output_dir") or tempfile.mkdtemp(prefix="mcp_frames_")
+    from src.utils import output_paths as _output_paths
+
+    requested_dir = p.get("output_dir") or p.get("outputDir")
     # Each frame path is ffmpeg's bare output operand, so a directory starting
     # with "-" would make it an option (#350).
-    refused = option_like_path_error(out_dir, "output_dir")
+    refused = option_like_path_error(requested_dir, "output_dir") if requested_dir else None
     if refused:
         return _err(refused, code=OPTION_LIKE_PATH_REFUSED, category="invalid_input", retryable=False)
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-    except OSError as exc:
-        return _err(f"Could not create output_dir: {exc}")
+    if requested_dir:
+        # A caller-named directory must sit inside an output root, and the
+        # frames go into a fresh directory inside it: ffmpeg runs with -y, so
+        # writing frame_0000.jpg straight into the caller's directory would
+        # replace whatever file of that name is already there.
+        try:
+            parent = _output_paths.confine_output_path(requested_dir, field="output_dir", kind="dir")
+            out_dir = _output_paths.fresh_output_dir(parent, prefix="mcp_frames_")
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
+        except OSError as exc:
+            return _err(f"Could not create output_dir: {exc}")
+    else:
+        out_dir = tempfile.mkdtemp(prefix="mcp_frames_")
     paths, errors = [], []
     for i, ts in enumerate(timestamps):
         out_path = os.path.join(out_dir, f"frame_{i:04d}.jpg")
@@ -19820,11 +19850,19 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
         report_format = p.get("format") or p.get("report_format") or "markdown"
         include_steps = _setup_bool(p.get("include_steps", p.get("includeSteps")), True)
         overwrite = _setup_bool(p.get("overwrite"), False)
+        from src.utils import output_paths as _output_paths
+
+        try:
+            report_path = _output_paths.confine_optional_output_path(
+                p.get("path") or p.get("output_path") or p.get("outputPath"),
+                field="path", overwrite=overwrite)
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
         try:
             res = _execution_trace.export_execution_report(
                 execution_id=exec_id,
                 report_format=report_format,
-                output_path=p.get("path") or p.get("output_path") or p.get("outputPath"),
+                output_path=report_path,
                 overwrite=overwrite,
                 include_steps=include_steps,
             )
@@ -20144,13 +20182,30 @@ def resolve_control(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
 
 
 def _v2_corrections_path_for_clip(project_root: str, clip_dir: Optional[str], clip_id: Optional[str]) -> Optional[str]:
-    """Find the corrections.json path for a clip. Returns None if clip_dir can't be resolved."""
-    if clip_dir and os.path.isabs(clip_dir):
-        return os.path.join(clip_dir, "corrections.json")
+    """Find the corrections.json path for a clip. Returns None if clip_dir can't be resolved.
+
+    A caller-named clip_dir must be one of the project's clip directories: an
+    absolute path that resolves inside <project_root>/clips, or the name of a
+    directory there. Anything else raises OutputPathRefused, because the
+    corrections file is written into it.
+    """
+    clips_root = os.path.join(project_root, "clips")
+    if clip_dir:
+        from src.utils import output_paths as _output_paths
+
+        text = str(clip_dir)
+        real_root = os.path.realpath(clips_root)
+        if "\0" in text:
+            raise _output_paths.OutputPathRefused(f"clip_dir {text!r} refused: it contains a NUL byte")
+        candidate = text if os.path.isabs(text) else os.path.join(clips_root, text)
+        real_dir = os.path.realpath(candidate)
+        if os.path.dirname(real_dir) != real_root:
+            raise _output_paths.OutputPathRefused(
+                f"clip_dir {text!r} refused: it must be a directory directly inside {real_root}")
+        return os.path.join(real_dir, "corrections.json")
     # Walk clips/ to find a directory containing analysis.json with this clip_id
     if not clip_id:
         return None
-    clips_root = os.path.join(project_root, "clips")
     if not os.path.isdir(clips_root):
         return None
     for entry in os.listdir(clips_root):
@@ -20193,12 +20248,12 @@ def _v2_read_corrections(path: str, *, strict: bool = False) -> Dict[str, Any]:
 
 
 def _v2_write_corrections(path: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import output_paths as _output_paths
+
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp_path = path + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True, default=str)
-        os.replace(tmp_path, path)
+        with _output_paths.write_atomically(path) as staging:
+            with open(staging, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, sort_keys=True, default=str)
         return {"success": True, "path": path}
     except OSError as exc:
         return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -20234,7 +20289,7 @@ def _v2_update_field(project_root: str, p: Dict[str, Any], *, entity_type: str) 
 
     path = _v2_corrections_path_for_clip(project_root, clip_dir, clip_id)
     if not path:
-        return _err(f"Could not locate clip directory for clip_id={clip_id} under {project_root}/clips/. Pass clip_dir explicitly if the clip directory is non-standard.")
+        return _err(f"Could not locate clip directory for clip_id={clip_id} under {project_root}/clips/. Pass clip_dir (the name of a directory there) explicitly.")
 
     try:
         data = _v2_read_corrections(path, strict=True)
@@ -22515,45 +22570,65 @@ def project_manager(action: str, params: Optional[Dict[str, Any]] = None) -> Dic
 # TOOL 5: project_manager_folders
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@mcp.tool()
+# This tool's actions are a table (src/utils/action_registry.py): one entry per
+# action gives its handler, its parameters and what it returns, and the dispatch,
+# the valid-action list and the description below all come from it. The handlers
+# take (params, project_manager).
+
+def _pm_folders_list(p, pm):
+    folders = pm.GetFolderListInCurrentFolder() or []
+    return {"folders": [_project_folder_summary(f) for f in folders]}
+
+
+def _pm_folders_get_current(p, pm):
+    folder = pm.GetCurrentFolder()
+    if not folder:
+        return _err("No current folder")
+    return {"folder": _project_folder_summary(folder)}
+
+
+def _pm_folders_create(p, pm):
+    return {"success": bool(pm.CreateFolder(p["name"]))}
+
+
+def _pm_folders_delete(p, pm):
+    return {"success": bool(pm.DeleteFolder(p["name"]))}
+
+
+def _pm_folders_open(p, pm):
+    return {"success": bool(pm.OpenFolder(p["name"]))}
+
+
+def _pm_folders_goto_root(p, pm):
+    return {"success": bool(pm.GotoRootFolder())}
+
+
+def _pm_folders_goto_parent(p, pm):
+    return {"success": bool(pm.GotoParentFolder())}
+
+
+_PROJECT_MANAGER_FOLDERS_ACTIONS = ActionTable("project_manager_folders", (
+    Action("list", _pm_folders_list, returns="{folders}"),
+    Action("get_current", _pm_folders_get_current, returns="{folder}"),
+    Action("create", _pm_folders_create, params=("name",), returns="{success}"),
+    Action("delete", _pm_folders_delete, params=("name",), returns="{success}"),
+    Action("open", _pm_folders_open, params=("name",), returns="{success}"),
+    Action("goto_root", _pm_folders_goto_root, returns="{success}"),
+    Action("goto_parent", _pm_folders_goto_parent, returns="{success}"),
+))
+
+
+@mcp.tool(description=_PROJECT_MANAGER_FOLDERS_ACTIONS.describe(
+    "Navigate and manage project folders in the Project Manager."))
 @_guard_missing_params
 def project_manager_folders(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Navigate and manage project folders in the Project Manager.
-
-    Actions:
-      list() -> {folders}
-      get_current() -> {folder}
-      create(name) -> {success}
-      delete(name) -> {success}
-      open(name) -> {success}
-      goto_root() -> {success}
-      goto_parent() -> {success}
-    """
+    """Dispatches to _PROJECT_MANAGER_FOLDERS_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
     r = get_resolve()
     if r is None:
         return _not_connected_error()
     pm = r.GetProjectManager()
-
-    if action == "list":
-        folders = pm.GetFolderListInCurrentFolder() or []
-        return {"folders": [_project_folder_summary(f) for f in folders]}
-    elif action == "get_current":
-        folder = pm.GetCurrentFolder()
-        if not folder:
-            return _err("No current folder")
-        return {"folder": _project_folder_summary(folder)}
-    elif action == "create":
-        return {"success": bool(pm.CreateFolder(p["name"]))}
-    elif action == "delete":
-        return {"success": bool(pm.DeleteFolder(p["name"]))}
-    elif action == "open":
-        return {"success": bool(pm.OpenFolder(p["name"]))}
-    elif action == "goto_root":
-        return {"success": bool(pm.GotoRootFolder())}
-    elif action == "goto_parent":
-        return {"success": bool(pm.GotoParentFolder())}
-    return _unknown(action, ["list","get_current","create","delete","open","goto_root","goto_parent"])
+    return _PROJECT_MANAGER_FOLDERS_ACTIONS.run(action, p, pm, unknown=_unknown)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -25831,9 +25906,20 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             # and the plan names that budget before anyone commits to it.
             if _coerce_bool(p.get("dry_run"), True):
                 return _ok(**_grade_loop_mod.plan(source, lut, **kwargs))
+            from src.utils import output_paths as _output_paths
+
+            try:
+                grade_dir = _output_paths.confine_optional_output_path(
+                    p.get("output_dir") or p.get("outputDir"), field="output_dir", kind="dir")
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
+            if grade_dir:
+                # A fresh folder inside the one named: the ladder never replaces a
+                # .cube already there, and nothing planted in it is followed.
+                grade_dir = _output_paths.fresh_output_dir(grade_dir, prefix="grade_loop_")
             return _ok(**_grade_loop_mod.run(
                 source, lut,
-                output_dir=(p.get("output_dir") or p.get("outputDir")) or None,
+                output_dir=grade_dir,
                 **kwargs,
             ))
         except (_grade_loop_mod.GradeLoopError, _grade_loop_mod.cube_lut.CubeLutError) as exc:
@@ -25883,12 +25969,26 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             )
             if _coerce_bool(p.get("dry_run"), True):
                 return _ok(**_mix_plan_mod.plan(dialogue, **kwargs))
-            return _ok(**_mix_plan_mod.render(
-                dialogue,
-                output_path=(p.get("output_path") or p.get("outputPath")) or None,
-                program_normalize=p.get("program_normalize"),
-                **kwargs,
-            ))
+            from src.utils import output_paths as _output_paths
+
+            try:
+                mix_target = _output_paths.confine_optional_output_path(
+                    p.get("output_path") or p.get("outputPath"), field="output_path",
+                    overwrite=_coerce_bool(p.get("overwrite"), False))
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
+            if not mix_target:
+                return _ok(**_mix_plan_mod.render(
+                    dialogue, output_path=None,
+                    program_normalize=p.get("program_normalize"), **kwargs,
+                ))
+            with _output_paths.write_atomically(mix_target) as staging:
+                rendered = _mix_plan_mod.render(
+                    dialogue, output_path=staging,
+                    program_normalize=p.get("program_normalize"), **kwargs,
+                )
+            rendered["premix_path"] = mix_target
+            return _ok(**rendered)
         except _mix_plan_mod.MixPlanError as exc:
             return _err(str(exc), code="MIX_PLAN_REFUSED", category="invalid_input",
                         remediation=(
@@ -26171,16 +26271,22 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
             from src.utils.analysis_memory import session_start_context
             return session_start_context(project_root)
         # V2 C4: correction tools — per-clip sidecar JSON with provenance + changelog
-        if action == "update_shot_field":
-            return _v2_update_field(project_root, p, entity_type="shot")
-        if action == "update_clip_field":
-            return _v2_update_field(project_root, p, entity_type="clip")
-        if action == "get_field_history":
-            return _v2_get_field_history(project_root, p)
-        if action == "revert_field":
-            return _v2_revert_field(project_root, p)
-        if action == "list_corrections":
-            return _v2_list_corrections(project_root, p)
+        if action in ("update_shot_field", "update_clip_field", "get_field_history",
+                      "revert_field", "list_corrections"):
+            from src.utils import output_paths as _output_paths
+
+            try:
+                if action == "update_shot_field":
+                    return _v2_update_field(project_root, p, entity_type="shot")
+                if action == "update_clip_field":
+                    return _v2_update_field(project_root, p, entity_type="clip")
+                if action == "get_field_history":
+                    return _v2_get_field_history(project_root, p)
+                if action == "revert_field":
+                    return _v2_revert_field(project_root, p)
+                return _v2_list_corrections(project_root, p)
+            except _output_paths.OutputPathRefused as exc:
+                return _output_path_refused(exc)
         # C1 — DB-canonical analysis store (Phase A).
         if action == "db_status":
             from src.utils import analysis_store
@@ -26932,8 +27038,10 @@ async def media_analysis(action: str, params: Optional[Dict[str, Any]] = None, c
 def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Timeline version-on-mutate, archive, rollback, and brain-edit history (C6).
 
-    Every destructive timeline op auto-archives the working timeline to the Archive
-    bin under an analysis_run_id; these actions let you inspect and control that.
+    A destructive timeline op archives the current timeline to the Archive bin
+    under an analysis_run_id before it runs (actions that build a new timeline
+    skip it, and `_versioning` on each response says what happened); these
+    actions let you inspect and control that history.
 
     Actions:
       begin_run(label?, initiator?, analysis_run_id?) -> {success, analysis_run_id, label, initiator, started_at}
@@ -27083,7 +27191,9 @@ def timeline_versioning(action: str, params: Optional[Dict[str, Any]] = None) ->
                 limit=_safe_int(p.get("limit"), 50, minimum=1, maximum=1000),
             ),
         }
-    return _err(f"Unknown action: {action}")
+    return _unknown(action, ["begin_run", "end_run", "list_runs", "archive_current",
+                             "list_versions", "diff_versions", "diff_timelines", "get_history",
+                             "rollback", "prune", "registry", "media_pool_changes"])
 
 
 def _edit_engine_collect_items(tl, *, track_index: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -27436,8 +27546,11 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     Every loop is plan → confirm → execute. plan_* actions are dry-run by
     construction: they query the DB-canonical analysis store and return a
     per-decision rationale plus a stored plan_id. execute_* actions require a
-    confirm_token, run under the version-on-mutate hook (the timeline is
-    archived first), and return before/after metrics as readback.
+    confirm_token and return before/after metrics as readback.
+    execute_selects, execute_tighten and execute_silence_ripple build a NEW
+    timeline and leave the current one unchanged, so no version of the current
+    timeline is archived. execute_swap edits the current timeline in place and
+    archives a version of it first.
 
     Actions:
     - plan_selects(min_select_potential?, max_duration_seconds?, timeline_name?,
@@ -27466,8 +27579,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
     - plan_swap(track_index?, timeline_start_frame | item_name, kind?, limit?)
       — alternates for one timeline item via the similarity index.
     - execute_swap(plan_id, alternate_index, confirm_token?) — replaces the
-      item in place (lift + positioned append, same slot) on the current
-      timeline (version-archived first).
+      item in place (lift + positioned append, same slot) on the plan's
+      timeline. The timeline current at confirm time is archived first, so make
+      the plan's timeline current before confirming.
     - list_plans(limit?) / get_plan(plan_id)
     """
     p = _params(params)
@@ -28404,7 +28518,9 @@ def edit_engine(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
                     "operation": "edit_engine.execute_swap",
                     "warning": (
                         "Replaces one timeline item in place (lift + positioned append). "
-                        "A timeline version is archived first."
+                        "The timeline that is current when you confirm is archived first, then "
+                        "the plan's timeline is made current and edited: make the plan's "
+                        "timeline current before confirming, or the archive will not cover it."
                     ),
                     "timeline_name": plan.get("timeline_name"),
                     "slot": [item_block.get("timeline_start_frame"), item_block.get("timeline_end_frame")],
@@ -28885,16 +29001,30 @@ def timeline(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, 
         })
         if err:
             return _err(err)
+        from src.utils import output_paths as _output_paths
+
         try:
-            return _ok(**_offline_mod.author(
-                p.get("clips") or [],
-                str(p["output_path"]),
-                target=str(p.get("target") or _offline_mod.DEFAULT_TARGET),
-                name=str(p.get("name") or "Offline Conform"),
-                fps=float(p.get("fps") or _offline_mod.DEFAULT_FPS),
-                start_timecode=str(p.get("start_timecode") or "01:00:00:00"),
-                resolution=str(p.get("resolution") or "1920x1080"),
-            ))
+            offline_target = _output_paths.confine_output_path(
+                str(p["output_path"]), field="output_path",
+                overwrite=_coerce_bool(p.get("overwrite"), False))
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
+        try:
+            # Author into a private file beside the destination, then move it into
+            # place: a symlink planted at the destination after the check is
+            # replaced, not written through.
+            with _output_paths.write_atomically(offline_target) as staging:
+                authored = _offline_mod.author(
+                    p.get("clips") or [],
+                    staging,
+                    target=str(p.get("target") or _offline_mod.DEFAULT_TARGET),
+                    name=str(p.get("name") or "Offline Conform"),
+                    fps=float(p.get("fps") or _offline_mod.DEFAULT_FPS),
+                    start_timecode=str(p.get("start_timecode") or "01:00:00:00"),
+                    resolution=str(p.get("resolution") or "1920x1080"),
+                )
+            authored["output_path"] = offline_target
+            return _ok(**authored)
         except _offline_mod.OfflineFallbackError as exc:
             return _err(str(exc), code="OFFLINE_AUTHORING_REFUSED",
                         category="invalid_input", retryable=False,
@@ -29874,7 +30004,7 @@ def timeline_frame(action: str, params: Optional[Dict[str, Any]] = None) -> Any:
 
     Captures Resolve's processed output — grade, Fusion, titles, transitions —
     not the source file. For the raw camera file use
-    media_analysis(action="extract_frames").
+    media_pool_item(action="extract_frames").
 
     Actions:
       capture(timecode?|frame?, quality?, max_width?, format?, timeline_name?) -> MCP image content
@@ -31492,6 +31622,20 @@ def _trace_compact(rows: List[Dict[str, Any]], max_rows: int) -> Dict[str, Any]:
     return {"count": len(rows), "truncated": len(rows) > max_rows, "rows": rows[:max_rows]}
 
 
+def _trace_active_version_name(item: Any) -> Optional[str]:
+    """The item's active grade version name, or None when it cannot be read."""
+    try:
+        current = item.GetCurrentVersion()
+    except Exception:
+        return None
+    if isinstance(current, dict):
+        for key in ("versionName", "VersionName", "name"):
+            name = current.get(key)
+            if name is not None:
+                return str(name)
+    return None
+
+
 def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
     if p.get("report_path"):
         problem = _trace_report_path_problem(p.get("report_path"))
@@ -31609,8 +31753,37 @@ def _apply_trace_plan(p: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 if version_name:
                     # AddVersion switches the item to the NEW version, so the apply
-                    # lands there and the previous version stays intact.
+                    # lands there and the previous version stays intact. If that did
+                    # not happen, the apply would replace the very grade the caller
+                    # asked to keep, so this clip stops before ApplyGradeFromDRX.
+                    wanted = str(version_name).strip()
+                    rec["active_version_before"] = _trace_active_version_name(item)
                     rec["version_added"] = bool(item.AddVersion(version_name, 0))
+                    active = _trace_active_version_name(item)
+                    rec["version_verified"] = active is not None
+                    if not rec["version_added"]:
+                        if active is not None and active.strip() == wanted:
+                            # A re-run: the version already exists and is active,
+                            # which is exactly where the apply should land.
+                            rec["version_reused"] = True
+                        else:
+                            rec["reason"] = "version_not_created"
+                            rec["error"] = (
+                                f"version_not_created: AddVersion({version_name!r}) returned False "
+                                "(a version of that name may already exist without being active); "
+                                "DRX not applied, the active grade was not touched")
+                            rec["status"] = "failed"
+                            failed.append(rec)
+                            continue
+                    elif active is not None and active.strip() != wanted:
+                        rec["reason"] = "version_not_active"
+                        rec["error"] = (
+                            f"version_not_active: AddVersion({version_name!r}) returned True but the "
+                            f"active version is {active!r}; DRX not applied")
+                        rec["active_version"] = active
+                        rec["status"] = "failed"
+                        failed.append(rec)
+                        continue
                 graph = item.GetNodeGraph()
                 if not _has_method(graph, "ApplyGradeFromDRX"):
                     rec["error"] = "item graph does not expose ApplyGradeFromDRX"
@@ -32875,23 +33048,74 @@ def _invalid_indices(indices, length):
 # TOOL 23: gallery
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@mcp.tool()
+# An action table, like project_manager_folders. The handlers take (params, gallery).
+
+def _gallery_still_album_at(p, gal):
+    """(album, None) for params' album_index into the still albums, or (None, error)."""
+    albums = gal.GetGalleryStillAlbums() or []
+    idx = p.get("album_index", 0)
+    if _index_in_range(idx, len(albums)):
+        return albums[idx], None
+    return None, _err("Album index out of range")
+
+
+def _gallery_get_album_name(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"name": gal.GetAlbumName(album)}
+
+
+def _gallery_set_album_name(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"success": bool(gal.SetAlbumName(album, p["name"]))}
+
+
+def _gallery_get_current_album(p, gal):
+    return {"available": gal.GetCurrentStillAlbum() is not None}
+
+
+def _gallery_set_current_album(p, gal):
+    album, err = _gallery_still_album_at(p, gal)
+    return err if err else {"success": bool(gal.SetCurrentStillAlbum(album))}
+
+
+def _gallery_get_still_albums(p, gal):
+    albums = gal.GetGalleryStillAlbums() or []
+    return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
+
+
+def _gallery_get_power_grade_albums(p, gal):
+    albums = gal.GetGalleryPowerGradeAlbums() or []
+    return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
+
+
+def _gallery_create_still_album(p, gal):
+    return _ok() if gal.CreateGalleryStillAlbum() else _err("Failed to create still album")
+
+
+def _gallery_create_power_grade_album(p, gal):
+    return _ok() if gal.CreateGalleryPowerGradeAlbum() else _err("Failed to create power grade album")
+
+
+_GALLERY_ACTIONS = ActionTable("gallery", (
+    Action("get_album_name", _gallery_get_album_name, optional=("album_index",), returns="{name}"),
+    Action("set_album_name", _gallery_set_album_name, params=("name",), optional=("album_index",),
+           returns="{success}"),
+    Action("get_current_album", _gallery_get_current_album, returns="{available}"),
+    # album_index was documented as required here and has always defaulted to 0
+    # in the code, like the two above. The table says what the code does.
+    Action("set_current_album", _gallery_set_current_album, optional=("album_index",), returns="{success}"),
+    Action("get_still_albums", _gallery_get_still_albums, returns="{albums}"),
+    Action("get_power_grade_albums", _gallery_get_power_grade_albums, returns="{albums}"),
+    Action("create_still_album", _gallery_create_still_album, returns="{success}"),
+    Action("create_power_grade_album", _gallery_create_power_grade_album, returns="{success}"),
+))
+
+
+@mcp.tool(description=_GALLERY_ACTIONS.describe(
+    "Gallery album management.", footer="album_index is 0-based into the still albums list."))
 @_guard_missing_params
 def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Gallery album management.
-
-    Actions:
-      get_album_name(album_index?) -> {name}
-      set_album_name(name, album_index?) -> {success}
-      get_current_album() -> {available}
-      set_current_album(album_index) -> {success}
-      get_still_albums() -> {albums}
-      get_power_grade_albums() -> {albums}
-      create_still_album() -> {success}
-      create_power_grade_album() -> {success}
-
-    album_index is 0-based into the still albums list.
-    """
+    """Dispatches to _GALLERY_ACTIONS; the description sent to clients is built from it."""
     p = _params(params)
     _, proj, err = _check()
     if err:
@@ -32900,41 +33124,7 @@ def gallery(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, A
     gal = proj.GetGallery()
     if not gal:
         return _err("Gallery not available")
-
-    if action == "get_album_name":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"name": gal.GetAlbumName(albums[idx])}
-        return _err("Album index out of range")
-    elif action == "set_album_name":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"success": bool(gal.SetAlbumName(albums[idx], p["name"]))}
-        return _err("Album index out of range")
-    elif action == "get_current_album":
-        album = gal.GetCurrentStillAlbum()
-        return {"available": album is not None}
-    elif action == "set_current_album":
-        albums = gal.GetGalleryStillAlbums() or []
-        idx = p.get("album_index", 0)
-        if _index_in_range(idx, len(albums)):
-            return {"success": bool(gal.SetCurrentStillAlbum(albums[idx]))}
-        return _err("Album index out of range")
-    elif action == "get_still_albums":
-        albums = gal.GetGalleryStillAlbums() or []
-        return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
-    elif action == "get_power_grade_albums":
-        albums = gal.GetGalleryPowerGradeAlbums() or []
-        return {"albums": [{"name": gal.GetAlbumName(a), "index": i} for i, a in enumerate(albums)]}
-    elif action == "create_still_album":
-        album = gal.CreateGalleryStillAlbum()
-        return _ok() if album else _err("Failed to create still album")
-    elif action == "create_power_grade_album":
-        album = gal.CreateGalleryPowerGradeAlbum()
-        return _ok() if album else _err("Failed to create power grade album")
-    return _unknown(action, ["get_album_name","set_album_name","get_current_album","set_current_album","get_still_albums","get_power_grade_albums","create_still_album","create_power_grade_album"])
+    return _GALLERY_ACTIONS.run(action, p, gal, unknown=_unknown)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -33469,7 +33659,13 @@ def _fusion_group_settings_splice_inputs(p: Dict[str, Any]) -> Dict[str, Any]:
         return _err(f"template_path not found: {template_path}")
     dest_path = p.get("dest_path")
     if dest_path:
-        dest_path = os.path.abspath(str(dest_path))
+        from src.utils import output_paths as _output_paths
+
+        try:
+            dest_path = _output_paths.confine_output_path(
+                str(dest_path), field="dest_path", overwrite=_coerce_bool(p.get("overwrite"), False))
+        except _output_paths.OutputPathRefused as exc:
+            return _output_path_refused(exc)
     else:
         root, ext = os.path.splitext(source_path)
         dest_path = f"{root}.patched{ext or '.setting'}"
@@ -34590,7 +34786,7 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
       bulk_set_inputs(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, value
       bulk_set_expressions(ops) -> {results, op_count} — each op requires timeline scope plus tool_name, input_name, expression
       group_settings_export(group_name, path, include_advisory?) -> {path, published_inputs, input_count}
-      group_settings_splice_inputs(source_path, template_path, dest_path?, source_group_name?, template_group_name?) -> {dest_path, summary}
+      group_settings_splice_inputs(source_path, template_path, dest_path?, overwrite?, source_group_name?, template_group_name?) -> {dest_path, summary}
         Replace a source .setting's `Inputs = ordered() { ... }` block with the matching block from template_path.
         Both files are read; neither GroupOperator is loaded into Resolve. Inner tools and outer structure are preserved.
       group_settings_load(group_name, settings_path, backup_path?, undo_name?) -> {settings_path, backup_path}
@@ -36651,6 +36847,7 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
       topics(category?) -> {topics}  — the index: id, summary, size, sections, related.
         Categories: workflow (task playbooks), guide, kernel (per-surface tool maps),
         reference (exhaustive ledgers), repo (contributing to this project).
+        Adds `missing_corpus` only when this install lacks part of the corpus.
       get(topic, section?, inline?) -> {content}  — resolved prose. Accepts natural
         aliases ("tighten", "dead air", "grading"). `section` returns one heading's
         subtree; `inline=false` skips the referenced documents.
@@ -36666,8 +36863,12 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
         if action == "topics":
             category = p.get("category")
             listing = _knowledge_mod.topics(category=str(category) if category else None)
-            return _ok(topics=listing, count=len(listing),
-                       categories=list(_knowledge_mod.CATEGORIES))
+            result = _ok(topics=listing, count=len(listing),
+                         categories=list(_knowledge_mod.CATEGORIES))
+            missing_corpus = _knowledge_mod.missing_corpus()
+            if missing_corpus:
+                result["missing_corpus"] = missing_corpus
+            return result
         if action == "get":
             err, _clean = _validate_params(p, {
                 "topic": {"type": str, "required": True, "non_empty": True},
@@ -36693,8 +36894,12 @@ def knowledge(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str,
     except _knowledge_mod.KnowledgeError as exc:
         # The message already names the real topics or sections, so an agent that
         # guessed wrong can correct itself without a second round-trip.
-        return _err(str(exc), code="UNKNOWN_TOPIC", category="invalid_params",
-                    retryable=False)
+        failure = _err(str(exc), code="UNKNOWN_TOPIC", category="invalid_params",
+                       retryable=False)
+        missing_corpus = _knowledge_mod.missing_corpus()
+        if missing_corpus:
+            failure["missing_corpus"] = missing_corpus
+        return failure
 
     return _unknown(action, _KNOWLEDGE_ACTIONS)
 
@@ -36942,6 +37147,28 @@ def _install_skills(fastmcp) -> int:
     return added
 
 
+def _mcp_sdk_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("mcp")
+    except Exception:
+        return "unknown version"
+
+
+def _report_dispatch_problem(message: str) -> None:
+    """Log it, and say it on stderr.
+
+    The server log is a file most users never open, and it is off entirely when
+    RESOLVE_MCP_LOG_FILE is empty. stderr is what an MCP client shows or keeps
+    for a server that misbehaves, and unlike stdout it is not the protocol.
+    """
+    logger.warning(message)
+    try:
+        print(f"davinci-resolve-mcp: {message}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def _install_threaded_tool_dispatch(fastmcp) -> int:
     """Run synchronous tool bodies in a worker thread instead of inline on the
     event loop.
@@ -36957,8 +37184,17 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     and its result is then discarded rather than sent.
 
     Couples to mcp SDK private attrs (ToolManager._tools, Tool.fn /
-    Tool.is_async; verified on mcp 1.27 and 1.30). Best-effort: if that shape
+    Tool.is_async; verified on mcp 1.30). Best-effort: if that shape
     changes, leave the tools as-is, falling back to the current inline behavior.
+
+    That fallback is a real regression (one slow Resolve call freezes the
+    transport again), and requirements.txt allows any mcp 1.x, so an SDK minor
+    can cause it with no change here. So it is reported: an unknown shape, or
+    any sync tool left unwrapped, is written to the server log and to stderr
+    (stdout is the protocol channel) naming the installed SDK, and
+    tests/test_threaded_tool_dispatch.py runs this against the real FastMCP so
+    the suite, which CI runs on the newest allowed SDK, fails on one that no
+    longer fits. Nothing here stops an install from resolving such an SDK.
     """
     import functools
     import inspect
@@ -36999,7 +37235,13 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
 
     manager = getattr(fastmcp, "_tool_manager", None)
     tools = getattr(manager, "_tools", None)
-    if not isinstance(tools, dict) or not tools:
+    if isinstance(tools, dict) and not tools:
+        return 0  # a server with no tools registered: nothing to wrap, nothing wrong
+    if not isinstance(tools, dict):
+        _report_dispatch_problem(
+            f"Threaded tool dispatch NOT installed: this MCP SDK ({_mcp_sdk_version()}) does not "
+            "expose its tools the way this server expects. Tools will run inline on the event "
+            "loop, so a slow Resolve call blocks the connection until it returns.")
         return 0
 
     def _offloaded(fn):
@@ -37026,15 +37268,82 @@ def _install_threaded_tool_dispatch(fastmcp) -> int:
     for tool in tools.values():
         if getattr(tool, "is_async", False):
             continue
+        original = getattr(tool, "fn", None)
         try:
-            tool.fn = _offloaded(tool.fn)
+            tool.fn = _offloaded(original)
             tool.is_async = True
         except Exception as exc:  # unexpected SDK shape — keep the original tool
+            # Both or neither: an async function the SDK still believes is sync
+            # would be called without being awaited and return a coroutine.
+            try:
+                tool.fn = original
+            except Exception:
+                pass
             logger.warning(f"threaded tool dispatch skipped for {getattr(tool, 'name', '?')}: {exc}")
             continue
         wrapped += 1
+    left_inline = sorted(
+        str(getattr(tool, "name", "?")) for tool in tools.values()
+        if not getattr(tool, "is_async", False))
+    if left_inline:
+        _report_dispatch_problem(
+            f"Threaded tool dispatch left {len(left_inline)} tool(s) running inline on MCP SDK "
+            f"{_mcp_sdk_version()}: {', '.join(left_inline)}")
     logger.info(f"Threaded tool dispatch installed for {wrapped} tools")
     return wrapped
+
+
+def _advertise_tool_actions(fastmcp) -> int:
+    """Put each tool's valid actions into the schema a client is sent.
+
+    Every compound tool takes a free-text `action`, and until now the only list
+    of valid ones was prose in the description. The schema's `action` becomes
+    "one of these names, or any string": the list is what a client or model
+    reads, and any string is still accepted on purpose. With a bare enum a
+    client that validates before sending (or the SDK itself) rejects a wrong
+    name, and the caller gets a generic validation error in place of this
+    server's reply, which lists the valid actions.
+
+    The lists come from src/utils/tool_action_index.py, generated from this file
+    (see scripts/gen_tool_action_index.py). A tool with no entry keeps its plain
+    string. Nothing here changes what a tool accepts: FastMCP validates calls
+    against the function signature, not against this schema.
+
+    Like the threaded dispatch below, this reaches into the SDK's tool objects
+    (`ToolManager._tools`, `Tool.parameters`), so a shape it does not recognise
+    is reported, and tests/test_tool_action_index.py runs it against the real SDK.
+    """
+    from src.utils.tool_action_index import TOOL_ACTIONS
+
+    if type(fastmcp).__module__.endswith("mcp_import_stubs"):
+        return 0  # the stand-in used to import this module without the SDK: it has no schemas
+    manager = getattr(fastmcp, "_tool_manager", None)
+    tools = getattr(manager, "_tools", None)
+    if not isinstance(tools, dict):
+        logger.warning(
+            "Tool actions NOT advertised: this MCP SDK (%s) does not expose its tools the way "
+            "this server expects. Tools still work; their schemas list no actions.", _mcp_sdk_version())
+        return 0
+    advertised = 0
+    for name, tool in tools.items():
+        actions = TOOL_ACTIONS.get(name)
+        parameters = getattr(tool, "parameters", None)
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        current = properties.get("action") if isinstance(properties, dict) else None
+        if not actions or not isinstance(current, dict):
+            continue
+        described = {"anyOf": [{"type": "string", "enum": list(actions)}, {"type": "string"}]}
+        for key in ("title", "description"):
+            if key in current:
+                described[key] = current[key]
+        properties["action"] = described
+        advertised += 1
+    return advertised
+
+
+# At import, not only under __main__: the networked transports and the tests
+# import this module and list its tools without going through the block below.
+_advertise_tool_actions(mcp)
 
 
 if __name__ == "__main__":
@@ -37045,9 +37354,9 @@ if __name__ == "__main__":
     _install_threaded_tool_dispatch(mcp)
     _install_skills(mcp)
 
-    # Support --full flag to run the 377-tool granular server instead
+    # Support --full flag to run the 390-tool granular server instead
     if "--full" in sys.argv:
-        logger.info("Starting full 377-tool granular server...")
+        logger.info("Starting full 390-tool granular server...")
         sys.argv = [arg for arg in sys.argv if arg != "--full"]
         from src.granular import mcp as granular_mcp
         from src.granular.common import connect_at_startup

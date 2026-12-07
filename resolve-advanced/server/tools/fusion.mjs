@@ -8,6 +8,7 @@
  */
 
 import fs from 'node:fs/promises';
+import { writeToolOutput } from '../output-root.mjs';
 import { z } from 'zod';
 import { fusion } from '../libs.mjs';
 
@@ -28,6 +29,12 @@ function asText(out) {
 
 export const fusionTool = {
   name: 'fusion',
+  // Every action this tool dispatches. The server advertises these in the tool's schema and
+  // names them when an unknown one is asked for; test/tool-actions.test.mjs keeps the list equal
+  // to the dispatch below.
+  actions: [
+    'generate', 'generate_from_template', 'list_templates', 'to_api_calls',
+  ],
   description:
     'Declarative Fusion composition (.comp) authoring — offline, no Resolve required. Actions: generate, generate_from_template, list_templates, to_api_calls.',
   async handler({ action, args }) {
@@ -37,7 +44,7 @@ export const fusionTool = {
       const out = fx.generateComp(p.spec);
       const text = asText(out);
       if (p.outputPath) {
-        await fs.writeFile(p.outputPath, text);
+        p.outputPath = await writeToolOutput(p.outputPath, text, { field: 'outputPath', args });
         return { outputPath: p.outputPath, bytes: Buffer.byteLength(text) };
       }
       return { comp: text };
@@ -47,7 +54,7 @@ export const fusionTool = {
       const out = fx.generateFromTemplate(p.templateName, p.params || {});
       const text = asText(out);
       if (p.outputPath) {
-        await fs.writeFile(p.outputPath, text);
+        p.outputPath = await writeToolOutput(p.outputPath, text, { field: 'outputPath', args });
         return { outputPath: p.outputPath, bytes: Buffer.byteLength(text) };
       }
       return { comp: text };
