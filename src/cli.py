@@ -193,7 +193,9 @@ def _parse_actions_from_description(description: str, known_actions: List[str]) 
 def build_registry() -> Dict[str, ToolSpec]:
     """Build the complete tool and action registry from ``src.server``."""
     server_module, tool_actions = _load_server()
-    tool_map = server_module.mcp._tool_manager._tools
+    from src.utils.mcp_sdk import iter_tools
+
+    tool_map = {tool.name: tool for tool in iter_tools(server_module.mcp)}
     registry: Dict[str, ToolSpec] = {}
     for name in sorted(tool_map):
         tool_obj = tool_map[name]

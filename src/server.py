@@ -37317,8 +37317,15 @@ def _advertise_tool_actions(fastmcp) -> int:
 
     if type(fastmcp).__module__.endswith("mcp_import_stubs"):
         return 0  # the stand-in used to import this module without the SDK: it has no schemas
-    manager = getattr(fastmcp, "_tool_manager", None)
-    tools = getattr(manager, "_tools", None)
+    from src.utils.mcp_sdk import IS_FASTMCP4, iter_tools
+
+    if IS_FASTMCP4:
+        # FastMCP 4 keeps tools on its local provider, not a ToolManager.
+        has_provider = any(getattr(fastmcp, attr, None) is not None for attr in ("local_provider", "_local_provider"))
+        tools = {getattr(tool, "name", None): tool for tool in iter_tools(fastmcp)} if has_provider else None
+    else:
+        manager = getattr(fastmcp, "_tool_manager", None)
+        tools = getattr(manager, "_tools", None)
     if not isinstance(tools, dict):
         logger.warning(
             "Tool actions NOT advertised: this MCP SDK (%s) does not expose its tools the way "

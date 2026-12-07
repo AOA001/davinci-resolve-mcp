@@ -5,6 +5,7 @@ What is asserted is that the script measures the real tool list, adds up, and
 can read an advertised action list in either form a server emits it.
 """
 
+import asyncio
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts import measure_tool_surface as surface  # noqa: E402
+from src.utils.mcp_sdk import list_wire_tools  # noqa: E402
 
 
 class MeasureToolSurfaceTest(unittest.TestCase):
@@ -25,7 +27,7 @@ class MeasureToolSurfaceTest(unittest.TestCase):
 
         import src.server as server
 
-        listed = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+        listed = {tool.name: tool for tool in asyncio.run(list_wire_tools(server.mcp))}
         rows = {row["tool"]: row for row in surface.compound_tools()}
         self.assertEqual(sorted(rows), sorted(listed))
         for name in ("timeline", "gallery", "knowledge"):

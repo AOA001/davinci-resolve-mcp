@@ -8,6 +8,7 @@ exists. These tests fail when it is stale, and check what a client is sent.
 
 import ast
 import asyncio
+
 import sys
 import unittest
 from pathlib import Path
@@ -19,6 +20,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from scripts import gen_tool_action_index as generator  # noqa: E402
 from src.utils import tool_action_index  # noqa: E402
 from src.utils.action_registry import advertised_actions_in_source  # noqa: E402
+from src.utils.mcp_sdk import FastMCP, list_wire_tools  # noqa: E402
 
 
 class ToolActionIndexTest(unittest.TestCase):
@@ -89,7 +91,7 @@ class AdvertisedSchemaTest(unittest.TestCase):
         import src.server as server
 
         cls.server = server
-        cls.tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+        cls.tools = {tool.name: tool for tool in asyncio.run(list_wire_tools(server.mcp))}
 
     def test_each_tool_lists_its_actions_and_still_takes_any_string(self):
         for name, actions in tool_action_index.TOOL_ACTIONS.items():
@@ -137,7 +139,7 @@ class AdvertisedSchemaTest(unittest.TestCase):
         before = {name: tool.inputSchema["properties"]["action"] for name, tool in self.tools.items()}
         self.server._advertise_tool_actions(self.server.mcp)
         after = {tool.name: tool.inputSchema["properties"]["action"]
-                 for tool in asyncio.run(self.server.mcp.list_tools())}
+                 for tool in asyncio.run(list_wire_tools(self.server.mcp))}
         self.assertEqual(before, after)
 
     def test_the_import_stand_in_is_skipped_quietly(self):
@@ -148,8 +150,6 @@ class AdvertisedSchemaTest(unittest.TestCase):
             self.assertEqual(self.server._advertise_tool_actions(stub_class()), 0)
 
     def test_it_works_on_a_fresh_server_from_the_installed_sdk(self):
-        from mcp.server.fastmcp import FastMCP
-
         app = FastMCP("advertise-shape")
 
         @app.tool()
@@ -161,7 +161,7 @@ class AdvertisedSchemaTest(unittest.TestCase):
             return {}
 
         self.assertEqual(self.server._advertise_tool_actions(app), 1)
-        listed = {tool.name: tool for tool in asyncio.run(app.list_tools())}
+        listed = {tool.name: tool for tool in asyncio.run(list_wire_tools(app))}
         self.assertEqual(
             [b for b in listed["knowledge"].inputSchema["properties"]["action"]["anyOf"] if "enum" in b][0]["enum"],
             tool_action_index.TOOL_ACTIONS["knowledge"])

@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+
 import json
 import re
 import shutil
@@ -75,9 +76,10 @@ def _row(name: str, description: str, schema: Dict[str, Any], whole: Dict[str, A
 
 def compound_tools() -> List[Dict[str, Any]]:
     import src.server as server
+    from src.utils.mcp_sdk import list_wire_tools
 
     rows = []
-    for tool in asyncio.run(server.mcp.list_tools()):
+    for tool in asyncio.run(list_wire_tools(server.mcp)):
         whole = tool.model_dump(mode="json", exclude_none=True, by_alias=True)
         rows.append(_row(tool.name, tool.description or "", tool.inputSchema or {}, whole))
     return rows
